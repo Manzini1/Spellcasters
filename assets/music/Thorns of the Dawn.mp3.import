@@ -1,0 +1,19 @@
+[remap]
+
+importer="mp3"
+type="AudioStreamMP3"
+uid="uid://puengehqoi03"
+path="res://.godot/imported/Thorns of the Dawn.mp3-85a03fe99fa3c3eb4f8af5ccdc51987a.mp3str"
+
+[deps]
+
+source_file="res://assets/music/Thorns of the Dawn.mp3"
+dest_files=["res://.godot/imported/Thorns of the Dawn.mp3-85a03fe99fa3c3eb4f8af5ccdc51987a.mp3str"]
+
+[params]
+
+loop=false
+loop_offset=0
+bpm=0
+beat_count=0
+bar_beats=4

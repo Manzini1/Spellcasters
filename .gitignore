@@ -1,0 +1,9 @@
+.godot/
+.dotnet-home/
+.mono/
+bin/
+obj/
+*.tmp
+*.user
+*.old
+*.exe

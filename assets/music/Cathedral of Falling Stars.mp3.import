@@ -1,0 +1,19 @@
+[remap]
+
+importer="mp3"
+type="AudioStreamMP3"
+uid="uid://bsu5lmtng04rc"
+path="res://.godot/imported/Cathedral of Falling Stars.mp3-9e14521ea6715d6ba6496da092edccca.mp3str"
+
+[deps]
+
+source_file="res://assets/music/Cathedral of Falling Stars.mp3"
+dest_files=["res://.godot/imported/Cathedral of Falling Stars.mp3-9e14521ea6715d6ba6496da092edccca.mp3str"]
+
+[params]
+
+loop=false
+loop_offset=0
+bpm=0
+beat_count=0
+bar_beats=4

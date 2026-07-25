@@ -1,0 +1,178 @@
+[gd_scene format=3 uid="uid://bo5tsxvs5f73a"]
+
+[ext_resource type="Script" uid="uid://cchlo1mg7uahl" path="res://scripts/Main.cs" id="1_main"]
+[ext_resource type="Script" uid="uid://bawuldwyummp5" path="res://scripts/MageController.cs" id="2_mage"]
+
+[sub_resource type="BoxMesh" id="mesh_floor"]
+size = Vector3(120, 0.16, 120)
+
+[sub_resource type="StandardMaterial3D" id="mat_floor"]
+albedo_color = Color(0.18, 0.22, 0.18, 1)
+roughness = 0.85
+
+[sub_resource type="BoxShape3D" id="shape_floor"]
+size = Vector3(120, 0.16, 120)
+
+[sub_resource type="BoxMesh" id="mesh_wall_ns"]
+size = Vector3(120, 3.2, 0.35)
+
+[sub_resource type="StandardMaterial3D" id="mat_wall"]
+albedo_color = Color(0.25, 0.22, 0.2, 1)
+roughness = 0.85
+
+[sub_resource type="BoxShape3D" id="shape_wall_ns"]
+size = Vector3(120, 3.2, 0.35)
+
+[sub_resource type="BoxMesh" id="mesh_wall_ew"]
+size = Vector3(0.35, 3.2, 120)
+
+[sub_resource type="BoxShape3D" id="shape_wall_ew"]
+size = Vector3(0.35, 3.2, 120)
+
+[sub_resource type="CapsuleMesh" id="mesh_player_marker"]
+radius = 0.45
+height = 1.8
+
+[sub_resource type="StandardMaterial3D" id="mat_player_marker"]
+albedo_color = Color(0.95, 0.18, 0.05, 1)
+emission_enabled = true
+emission = Color(0.95, 0.18, 0.05, 1)
+emission_energy_multiplier = 0.35
+
+[sub_resource type="CapsuleMesh" id="mesh_npc_marker"]
+radius = 0.45
+height = 1.8
+
+[sub_resource type="StandardMaterial3D" id="mat_npc_marker"]
+albedo_color = Color(0.05, 0.35, 0.95, 1)
+emission_enabled = true
+emission = Color(0.05, 0.35, 0.95, 1)
+emission_energy_multiplier = 0.35
+
+[sub_resource type="Environment" id="env_main"]
+background_mode = 1
+background_color = Color(0.04, 0.05, 0.07, 1)
+ambient_light_source = 2
+ambient_light_color = Color(0.45, 0.48, 0.55, 1)
+
+[node name="Main" type="Node3D" unique_id=1713266696]
+script = ExtResource("1_main")
+
+[node name="Floor" type="StaticBody3D" parent="." unique_id=1690692409 groups=["arena"]]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, -0.08, 0)
+collision_mask = 4
+
+[node name="Mesh" type="MeshInstance3D" parent="Floor" unique_id=275486746]
+mesh = SubResource("mesh_floor")
+surface_material_override/0 = SubResource("mat_floor")
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="Floor" unique_id=804489112]
+shape = SubResource("shape_floor")
+
+[node name="NorthWall" type="StaticBody3D" parent="." unique_id=28432306 groups=["walls"]]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.6, -60)
+collision_mask = 4
+
+[node name="Mesh" type="MeshInstance3D" parent="NorthWall" unique_id=1347857904]
+mesh = SubResource("mesh_wall_ns")
+surface_material_override/0 = SubResource("mat_wall")
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="NorthWall" unique_id=1146967436]
+shape = SubResource("shape_wall_ns")
+
+[node name="SouthWall" type="StaticBody3D" parent="." unique_id=412399722 groups=["walls"]]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.6, 60)
+collision_mask = 4
+
+[node name="Mesh" type="MeshInstance3D" parent="SouthWall" unique_id=2056502491]
+mesh = SubResource("mesh_wall_ns")
+surface_material_override/0 = SubResource("mat_wall")
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="SouthWall" unique_id=1548063036]
+shape = SubResource("shape_wall_ns")
+
+[node name="EastWall" type="StaticBody3D" parent="." unique_id=1166052622 groups=["walls"]]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 60, 1.6, 0)
+collision_mask = 4
+
+[node name="Mesh" type="MeshInstance3D" parent="EastWall" unique_id=1284376323]
+mesh = SubResource("mesh_wall_ew")
+surface_material_override/0 = SubResource("mat_wall")
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="EastWall" unique_id=20576617]
+shape = SubResource("shape_wall_ew")
+
+[node name="WestWall" type="StaticBody3D" parent="." unique_id=929654422 groups=["walls"]]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -60, 1.6, 0)
+collision_mask = 4
+
+[node name="Mesh" type="MeshInstance3D" parent="WestWall" unique_id=2107043686]
+mesh = SubResource("mesh_wall_ew")
+surface_material_override/0 = SubResource("mat_wall")
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="WestWall" unique_id=1564889133]
+shape = SubResource("shape_wall_ew")
+
+[node name="PlayerMage" type="StaticBody3D" parent="." unique_id=2039018]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -24, 0, 0)
+collision_layer = 2
+collision_mask = 4
+script = ExtResource("2_mage")
+IsPlayerControlled = true
+DisplayName = "Jogador 1"
+
+[node name="EditorMarker" type="MeshInstance3D" parent="PlayerMage" unique_id=2025244640]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.9, 0)
+mesh = SubResource("mesh_player_marker")
+surface_material_override/0 = SubResource("mat_player_marker")
+
+[node name="NpcMage" type="StaticBody3D" parent="." unique_id=1255187487]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 24, 0, 0)
+collision_layer = 2
+collision_mask = 4
+script = ExtResource("2_mage")
+Team = 1
+DisplayName = "Jogador 2"
+
+[node name="EditorMarker" type="MeshInstance3D" parent="NpcMage" unique_id=1911686578]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.9, 0)
+mesh = SubResource("mesh_npc_marker")
+surface_material_override/0 = SubResource("mat_npc_marker")
+
+[node name="Mage3" type="StaticBody3D" parent="." unique_id=876091494]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -24)
+collision_layer = 2
+collision_mask = 4
+script = ExtResource("2_mage")
+Team = 2
+DisplayName = "Jogador 3"
+
+[node name="EditorMarker" type="MeshInstance3D" parent="Mage3" unique_id=1520943680]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.9, 0)
+mesh = SubResource("mesh_player_marker")
+surface_material_override/0 = SubResource("mat_player_marker")
+
+[node name="Mage4" type="StaticBody3D" parent="." unique_id=308019676]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 24)
+collision_layer = 2
+collision_mask = 4
+script = ExtResource("2_mage")
+Team = 3
+DisplayName = "Jogador 4"
+
+[node name="EditorMarker" type="MeshInstance3D" parent="Mage4" unique_id=1585049467]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.9, 0)
+mesh = SubResource("mesh_npc_marker")
+surface_material_override/0 = SubResource("mat_npc_marker")
+
+[node name="Sun" type="DirectionalLight3D" parent="." unique_id=1079029772]
+transform = Transform3D(0.8191522, -0.4262502, 0.3837974, 0, 0.6691306, 0.7431448, -0.5735762, -0.6087487, 0.5481198, 0, 0, 0)
+light_energy = 1.5
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="." unique_id=1437279442]
+environment = SubResource("env_main")
+
+[node name="Camera" type="Camera3D" parent="." unique_id=1482931136]
+transform = Transform3D(1, 0, 0, 0, 0.529919, 0.848048, 0, -0.848048, 0.529919, 0, 8.5, 14.5)
+current = true
+fov = 48.0
