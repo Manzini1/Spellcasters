@@ -1,5 +1,9 @@
 using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 using Godot;
 
 namespace Spellcasters;
@@ -7,6 +11,9 @@ namespace Spellcasters;
 public static class GameDebugLog
 {
 	private const string UserLogPath = "user://spellcasters_marker_debug.log";
+	private static readonly bool PrintEveryLineToConsole = false;
+	private static readonly ConcurrentQueue<string> PendingLines = new();
+	private static int _writerScheduled;
 
 	public static string LogPath => ProjectSettings.GlobalizePath(UserLogPath);
 
@@ -51,15 +58,42 @@ public static class GameDebugLog
 	private static void Write(string level, string area, string message)
 	{
 		var line = $"{Time.GetTicksMsec(),8} [{level}] [{area}] {message}";
-		GD.Print($"[DBG] {line}");
+		if (PrintEveryLineToConsole)
+			GD.Print($"[DBG] {line}");
 
-		try
+		PendingLines.Enqueue(line);
+		ScheduleBackgroundWrite();
+	}
+
+	private static void ScheduleBackgroundWrite()
+	{
+		if (Interlocked.Exchange(ref _writerScheduled, 1) != 0)
+			return;
+
+		_ = Task.Run(() =>
 		{
-			File.AppendAllText(LogPath, line + System.Environment.NewLine);
-		}
-		catch (Exception ex)
-		{
-			GD.PushWarning($"Could not write debug log: {ex.Message}");
-		}
+			while (true)
+			{
+				var batch = new List<string>(128);
+				while (batch.Count < 128 && PendingLines.TryDequeue(out var line))
+					batch.Add(line);
+
+				if (batch.Count > 0)
+				{
+					try
+					{
+						File.AppendAllLines(LogPath, batch);
+					}
+					catch
+					{
+						// Debug logging must never stall or interrupt gameplay.
+					}
+				}
+
+				Interlocked.Exchange(ref _writerScheduled, 0);
+				if (PendingLines.IsEmpty || Interlocked.Exchange(ref _writerScheduled, 1) != 0)
+					break;
+			}
+		});
 	}
 }

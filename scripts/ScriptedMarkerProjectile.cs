@@ -76,7 +76,7 @@ public partial class ScriptedMarkerProjectile : Node3D
 		if (horizontalWind.LengthSquared() < 0.001f)
 			return;
 
-		_velocity += horizontalWind * (0.18f * delta);
+		_velocity += horizontalWind * (0.22f * delta);
 	}
 
 	private bool TrySweepImpact(Vector3 from, Vector3 to, out Vector3 impactPosition, out MageController? hitMage)

@@ -37,6 +37,7 @@ public partial class MageController : StaticBody3D
 
 	public Marker3D Muzzle { get; private set; } = null!;
 	private Sprite3D _sprite = null!;
+	private Sprite3D _silhouetteSprite = null!;
 	private MeshInstance3D _shadow = null!;
 	private Node3D _hpBarRoot = null!;
 	private MeshInstance3D _hpBarFill = null!;
@@ -97,6 +98,30 @@ public partial class MageController : StaticBody3D
 			Position = new Vector3(0, SpriteCenterY, 0)
 		};
 		AddChild(_sprite);
+
+		_silhouetteSprite = new Sprite3D
+		{
+			Name = "OccludedSilhouette",
+			Texture = _sprite.Texture,
+			PixelSize = _sprite.PixelSize,
+			Billboard = BaseMaterial3D.BillboardModeEnum.Enabled,
+			RegionEnabled = true,
+			Position = _sprite.Position,
+			Visible = false,
+			CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+			MaterialOverride = new StandardMaterial3D
+			{
+				AlbedoColor = new Color(0.18f, 0.72f, 1.0f, 0.5f),
+				EmissionEnabled = true,
+				Emission = new Color(0.08f, 0.5f, 1.0f),
+				EmissionEnergyMultiplier = 1.15f,
+				Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+				ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+				NoDepthTest = true,
+				RenderPriority = 127
+			}
+		};
+		AddChild(_silhouetteSprite);
 		ApplySheet(GetSheetAnimation("idle_front"), false, true);
 
 		_shadow = new MeshInstance3D
@@ -250,6 +275,14 @@ public partial class MageController : StaticBody3D
 			return;
 
 		ApplySpriteModulate();
+	}
+
+	public void SetOccludedSilhouette(bool visible)
+	{
+		if (_silhouetteSprite == null)
+			return;
+
+		_silhouetteSprite.Visible = visible && IsAlive;
 	}
 
 	private void ApplySpriteModulate()
@@ -521,6 +554,8 @@ public partial class MageController : StaticBody3D
 		if (_currentSheetKey != animation.Key)
 		{
 			_sprite.Texture = LoadPlayerTexture(animation.Key) ?? CreateMageSheet(Team);
+			if (_silhouetteSprite != null)
+				_silhouetteSprite.Texture = _sprite.Texture;
 			_currentSheetKey = animation.Key;
 			_currentAnimation = animation;
 			_animationFrame = 0;
@@ -536,6 +571,8 @@ public partial class MageController : StaticBody3D
 		}
 
 		_sprite.FlipH = flipH;
+		if (_silhouetteSprite != null)
+			_silhouetteSprite.FlipH = flipH;
 	}
 
 	private void ApplyFrameRegion()
@@ -543,6 +580,8 @@ public partial class MageController : StaticBody3D
 		if (_sprite.Texture == null || _currentAnimation.FrameWidth <= 0 || _currentAnimation.FrameHeight <= 0)
 		{
 			_sprite.RegionEnabled = false;
+			if (_silhouetteSprite != null)
+				_silhouetteSprite.RegionEnabled = false;
 			return;
 		}
 
@@ -551,6 +590,11 @@ public partial class MageController : StaticBody3D
 		var row = sheetFrame / _currentAnimation.Columns;
 		_sprite.RegionEnabled = true;
 		_sprite.RegionRect = new Rect2(column * _currentAnimation.FrameWidth, row * _currentAnimation.FrameHeight, _currentAnimation.FrameWidth, _currentAnimation.FrameHeight);
+		if (_silhouetteSprite != null)
+		{
+			_silhouetteSprite.RegionEnabled = true;
+			_silhouetteSprite.RegionRect = _sprite.RegionRect;
+		}
 	}
 
 	private void NormalizeSpriteSize()
@@ -560,6 +604,8 @@ public partial class MageController : StaticBody3D
 
 		var height = Mathf.Max(1, _currentAnimation.FrameHeight > 0 ? _currentAnimation.FrameHeight : _sprite.Texture.GetHeight());
 		_sprite.PixelSize = TargetSpriteHeight / height;
+		if (_silhouetteSprite != null)
+			_silhouetteSprite.PixelSize = _sprite.PixelSize;
 	}
 
 	private SheetAnimation GetSheetAnimation(string key)

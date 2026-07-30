@@ -7,3 +7,6 @@ obj/
 *.user
 *.old
 *.exe
+*.msi
+*.blend1
+.codex-tmp/

@@ -1,12 +1,13 @@
 using Godot;
+using System.Collections.Generic;
 
 namespace Spellcasters;
 
 public partial class Projectile : RigidBody3D
 {
     private const double ArenaCollisionGraceSeconds = 0.16;
-    private const float WindFullInfluenceStrength = 6.4f;
-    private const float WindFullInfluenceTurnDegreesPerSecond = 30.0f;
+    private const float WindFullInfluenceStrength = 5.8f;
+    private const float WindFullInfluenceTurnDegreesPerSecond = 36.0f;
     private const string SparkSheetPath = "res://assets/sprites/projectiles/fire_anim.png";
     private const string FireSparkTrailPath = "res://assets/sprites/projectiles/fire_sparks.png";
     private const string IceShardPath = "res://assets/sprites/projectiles/ice_shard.png";
@@ -19,6 +20,7 @@ public partial class Projectile : RigidBody3D
     public delegate void ProjectileResolvedEventHandler(Projectile projectile, MageController? hitMage);
 
     public event ProjectileResolvedEventHandler? Resolved;
+    public event ProjectileResolvedEventHandler? PiercedMage;
 
     public MageController OwnerMage { get; set; } = null!;
     public WeaponType Weapon { get; set; }
@@ -42,13 +44,20 @@ public partial class Projectile : RigidBody3D
     private Label3D? _ghostModeLabel;
     private bool _animateSparkSprite;
     private GpuParticles3D _trail = null!;
+    private readonly HashSet<ulong> _piercedMageIds = new();
 
     public override void _Ready()
     {
+        AddToGroup("projectiles");
         ContactMonitor = true;
         MaxContactsReported = 4;
         CollisionLayer = 4;
-        CollisionMask = Kind == ProjectileKind.GhostSpear ? 2u : 1u | 2u;
+        CollisionMask = Kind switch
+        {
+            ProjectileKind.GhostSpear => 2u,
+            ProjectileKind.DaliaSword => 1u,
+            _ => 1u | 2u
+        };
         GravityScale = Kind == ProjectileKind.GhostSpear ? 0.55f : 1.0f;
         ContinuousCd = true;
         PhysicsMaterialOverride = IsMarkerProjectile
@@ -66,6 +75,8 @@ public partial class Projectile : RigidBody3D
             CreateFireSpriteVisual();
         else if (IsArrowProjectile())
             CreateArrowVisual();
+        else if (Kind == ProjectileKind.DaliaSword)
+            CreateSwordVisual();
         else if (IsScytheProjectile())
             CreateScytheVisual();
         else if (IsHealerProjectile())
@@ -161,6 +172,8 @@ public partial class Projectile : RigidBody3D
 
         if (body is MageController mage && IsEnemyMage(mage))
         {
+            if (TryPierceMage(mage))
+                return;
             Resolve(mage);
             return;
         }
@@ -168,6 +181,8 @@ public partial class Projectile : RigidBody3D
         var parentMage = body.GetParent() as MageController;
         if (parentMage != null && IsEnemyMage(parentMage))
         {
+            if (TryPierceMage(parentMage))
+                return;
             Resolve(parentMage);
             return;
         }
@@ -424,6 +439,59 @@ public partial class Projectile : RigidBody3D
             _sparkVisualRoot.AddChild(blade);
         }
 
+        UpdateSparkOrientation();
+    }
+
+    private void CreateSwordVisual()
+    {
+        _sparkVisualRoot = new Node3D { Name = "DaliaSwordVisualRoot" };
+        AddChild(_sparkVisualRoot);
+        _animateSparkSprite = false;
+
+        var steel = new StandardMaterial3D
+        {
+            AlbedoColor = new Color(0.82f, 0.88f, 0.96f),
+            Metallic = 0.72f,
+            Roughness = 0.24f
+        };
+        var gold = new StandardMaterial3D
+        {
+            AlbedoColor = new Color(0.96f, 0.62f, 0.16f),
+            EmissionEnabled = true,
+            Emission = new Color(0.72f, 0.28f, 0.04f),
+            EmissionEnergyMultiplier = 1.25f
+        };
+
+        _sparkVisualRoot.AddChild(new MeshInstance3D
+        {
+            Name = "Blade",
+            Position = new Vector3(0.18f, 0.0f, 0.0f),
+            Mesh = new BoxMesh { Size = new Vector3(1.35f, 0.12f, 0.055f) },
+            MaterialOverride = steel
+        });
+        _sparkVisualRoot.AddChild(new MeshInstance3D
+        {
+            Name = "Tip",
+            Position = new Vector3(0.91f, 0.0f, 0.0f),
+            RotationDegrees = new Vector3(0.0f, 0.0f, -90.0f),
+            Mesh = new CylinderMesh { TopRadius = 0.0f, BottomRadius = 0.11f, Height = 0.28f, RadialSegments = 4 },
+            MaterialOverride = steel
+        });
+        _sparkVisualRoot.AddChild(new MeshInstance3D
+        {
+            Name = "Guard",
+            Position = new Vector3(-0.5f, 0.0f, 0.0f),
+            Mesh = new BoxMesh { Size = new Vector3(0.09f, 0.62f, 0.1f) },
+            MaterialOverride = gold
+        });
+        _sparkVisualRoot.AddChild(new MeshInstance3D
+        {
+            Name = "Grip",
+            Position = new Vector3(-0.78f, 0.0f, 0.0f),
+            Mesh = new CylinderMesh { TopRadius = 0.055f, BottomRadius = 0.055f, Height = 0.48f, RadialSegments = 8 },
+            RotationDegrees = new Vector3(0.0f, 0.0f, 90.0f),
+            MaterialOverride = new StandardMaterial3D { AlbedoColor = new Color(0.18f, 0.07f, 0.035f) }
+        });
         UpdateSparkOrientation();
     }
 
@@ -708,6 +776,8 @@ public partial class Projectile : RigidBody3D
             var collider = colliderVariant.AsGodotObject() as Node;
             if (collider is MageController mage && IsEnemyMage(mage))
             {
+                if (TryPierceMage(mage))
+                    return;
                 Resolve(mage);
                 return;
             }
@@ -721,10 +791,23 @@ public partial class Projectile : RigidBody3D
             var distance = DistancePointToSegment(mage.GlobalPosition + Vector3.Up * 1.05f, _previousPosition, GlobalPosition);
             if (distance <= RadiusForWeapon() + 0.78f)
             {
+                if (TryPierceMage(mage))
+                    continue;
                 Resolve(mage);
                 return;
             }
         }
+    }
+
+    private bool TryPierceMage(MageController mage)
+    {
+        if (Kind != ProjectileKind.DaliaSword)
+            return false;
+
+        var id = mage.GetInstanceId();
+        if (_piercedMageIds.Add(id))
+            PiercedMage?.Invoke(this, mage);
+        return true;
     }
 
     private bool IsEnemyMage(MageController mage)
@@ -768,6 +851,7 @@ public partial class Projectile : RigidBody3D
             ProjectileKind.Spear => 0.18f,
             ProjectileKind.HeavySpear => 0.26f,
             ProjectileKind.GhostSpear => 0.2f,
+            ProjectileKind.DaliaSword => 0.2f,
             _ => 0.24f
         };
     }
@@ -791,6 +875,7 @@ public partial class Projectile : RigidBody3D
             ProjectileKind.HealerBind or ProjectileKind.HealerBindPulse => new Color(0.38f, 1.0f, 0.76f),
             ProjectileKind.Spear or ProjectileKind.HeavySpear => new Color(0.78f, 0.68f, 0.48f),
             ProjectileKind.GhostSpear => new Color(0.54f, 0.78f, 1.0f),
+            ProjectileKind.DaliaSword => new Color(0.88f, 0.9f, 1.0f),
             _ => new Color(1f, 0.82f, 0.15f)
         };
     }

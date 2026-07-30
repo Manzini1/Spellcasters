@@ -20,5 +20,7 @@ public enum ProjectileKind
 	HealerBindPulse = 43,
 	Spear = 50,
 	HeavySpear = 51,
-	GhostSpear = 52
+	GhostSpear = 52,
+	DaliaSword = 60,
+	MayaChakram = 70
 }

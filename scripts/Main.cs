@@ -6,12 +6,18 @@ namespace Spellcasters;
 
 public partial class Main : Node3D
 {
-	private const float ArenaHalfSize = 60.0f;
+	private const float ArenaHalfSize = 30.0f;
+	private const float ArenaFallEdge = 29.0f;
+	private const float ArenaFallSafetyLimit = 34.0f;
+	private const float FloatingIslandDepth = 3.2f;
+	private const string SpaceArenaScenePath = "res://arena_space_lowpoly.glb";
+	private const string SpaceSkyPanoramaPath = "res://assets/backgrounds/space_sky_panorama_v1.png";
 	private const float MinPower = 0.8f;
 	private const float MaxPower = 46.0f;
 	private const float PowerCurveExponent = 1.35f;
 	private const float ChargeSeconds = 3.0f;
 	private const float MoveSpeed = 5.0f;
+	private const float MoveAcceleration = 20.0f;
 	private const float MovementBudgetPerTurn = 18.0f;
 	private const float JumpVelocity = 7.2f;
 	private const float PlayerGravity = 18.0f;
@@ -40,7 +46,9 @@ public partial class Main : Node3D
 	private const int BurnTurnsOnIgnite = 2;
 	private const int BurnDamagePerTurn = 8;
 	private const int MaxChillStacks = 5;
+	private const int DaliaMeleeChargesPerTurn = 2;
 	private const float ChillMovePenaltyPerStack = 0.10f;
+	private const float GreaseMoveSpeedMultiplier = 0.55f;
 	private const float StickDeadzone = 0.18f;
 	private const float WindGaugeMaxStrength = 3.8f;
 	private const int NetworkPort = 7777;
@@ -74,11 +82,13 @@ public partial class Main : Node3D
 	private MageController _targetMage = null!;
 	private Camera3D _camera = null!;
 	private Projectile? _activeProjectile;
+	private ChakramProjectile? _activeMayaRoller;
 	private Node3D? _cinematicCameraTarget;
 	private Vector3 _cinematicCameraVelocity;
 	private Vector3 _impactCameraPosition;
 	private Vector3 _impactCameraBackDirection = Vector3.Back;
 	private float _impactCameraTimeRemaining;
+	private float _cameraReturnBlendRemaining;
 
 	private Label _networkStatusLabel = null!;
 	private Label _teamRosterLabel = null!;
@@ -87,6 +97,8 @@ public partial class Main : Node3D
 	private LineEdit _playerNameInput = null!;
 	private Control _characterSelectMenu = null!;
 	private Control _mainMenu = null!;
+	private TextureRect _mainMenuBackground = null!;
+	private readonly List<Texture2D> _mainMenuBackgroundFrames = new();
 	private Control _settingsMenu = null!;
 	private Control _gameHud = null!;
 	private Control _matchOverlay = null!;
@@ -109,9 +121,13 @@ public partial class Main : Node3D
 	private AudioStreamPlayer _musicPlayer = null!;
 	private Control _powerBarFrame = null!;
 	private Label _powerPercentLabel = null!;
+	private Label _scatterSplitHintLabel = null!;
 	private ColorRect _lastPowerMarker = null!;
 	private Node3D _aimRig = null!;
-	private MeshInstance3D _aimNeedle = null!;
+	private Node3D _lastAimGhostRig = null!;
+	private readonly List<MeshInstance3D> _aimTrajectorySegments = new();
+	private readonly List<MeshInstance3D> _lastAimGhostSegments = new();
+	private readonly List<Vector3> _lastLocalAimOffsets = new();
 	private MeshInstance3D _teleportTargetMarker = null!;
 	private Label3D _verticalAngleLabel = null!;
 	private WindGauge _windGauge = null!;
@@ -123,6 +139,7 @@ public partial class Main : Node3D
 	private float _cameraPitch = DefaultCameraPitch;
 	private float _power01;
 	private float _movementSpentThisTurn;
+	private float _currentMoveSpeed;
 	private float _localVerticalVelocity;
 	private float _projectileWaitSeconds;
 	private float _lastLocalPower01 = -1.0f;
@@ -151,7 +168,11 @@ public partial class Main : Node3D
 	private bool _isHost;
 	private bool _gameStarted;
 	private bool _restartScheduled;
+	private bool _characterSelectForInMatch;
 	private bool _yamariRecallUsedThisTurn;
+	private bool _lastAimGhostPending;
+	private bool _lastAimGhostVisibleThisTurn;
+	private int _daliaMeleeUsesThisTurn;
 	private MageClass _selectedMageClass = MageClass.Nydus;
 	private MatchMode _selectedMatchMode = MatchMode.FreeForAll;
 	private PendingStartAction _pendingStartAction = PendingStartAction.None;
@@ -167,6 +188,9 @@ public partial class Main : Node3D
 	private readonly List<PoisonPoolState> _poisonPools = new();
 	private readonly List<KaoriBindState> _kaoriBinds = new();
 	private readonly List<PersistentSpearState> _persistentSpears = new();
+	private readonly Dictionary<MageController, DaliaSwordState> _daliaSwords = new();
+	private readonly Dictionary<MageController, int> _mayaConvergenceHits = new();
+	private readonly Dictionary<MageController, MageController> _lastNpcTargets = new();
 	private readonly List<AudioStream> _musicPlaylist = new();
 	private readonly Dictionary<long, int> _peerToMageIndex = new();
 	private readonly Dictionary<MageController, int> _namelessMarks = new();
@@ -183,6 +207,8 @@ public partial class Main : Node3D
 	private int _pendingProjectilesInShot;
 	private int _remoteProjectilesInFlight;
 	private int _shotSequenceId;
+	private int _mainMenuBackgroundFrame;
+	private float _mainMenuBackgroundElapsed;
 
 	private readonly struct HillDef
 	{
@@ -212,8 +238,9 @@ public partial class Main : Node3D
 
 		public bool ContainsXZ(Vector3 position)
 		{
-			return Mathf.Abs(position.X - Center.X) <= Size.X * 0.5f &&
-				   Mathf.Abs(position.Z - Center.Z) <= Size.Z * 0.5f;
+			var offset = new Vector2(position.X - Center.X, position.Z - Center.Z);
+			var radius = Mathf.Min(Size.X, Size.Z) * 0.45f;
+			return offset.LengthSquared() <= radius * radius;
 		}
 	}
 
@@ -236,20 +263,22 @@ public partial class Main : Node3D
 
 	private sealed class PoisonPoolState
 	{
-		public PoisonPoolState(Vector3 position, MageController owner, int damagePerRound, float radius, int roundsRemaining)
+		public PoisonPoolState(Vector3 position, MageController owner, int explosionDamage, float radius, int roundsRemaining, Node3D visual)
 		{
 			Position = position;
 			Owner = owner;
-			DamagePerRound = damagePerRound;
+			ExplosionDamage = explosionDamage;
 			Radius = radius;
 			RoundsRemaining = roundsRemaining;
+			Visual = visual;
 		}
 
 		public Vector3 Position { get; }
 		public MageController Owner { get; }
-		public int DamagePerRound { get; }
+		public int ExplosionDamage { get; }
 		public float Radius { get; }
 		public int RoundsRemaining { get; set; }
+		public Node3D Visual { get; }
 	}
 
 	private sealed class BurnState
@@ -305,6 +334,18 @@ public partial class Main : Node3D
 		public int RoundsRemaining { get; set; }
 	}
 
+	private sealed class DaliaSwordState
+	{
+		public DaliaSwordState(MageController owner, Node3D visual)
+		{
+			Owner = owner;
+			Visual = visual;
+		}
+
+		public MageController Owner { get; }
+		public Node3D Visual { get; }
+	}
+
 	private MageController LocalMage => _localMageIndex >= 0 && _localMageIndex < _mages.Count ? _mages[_localMageIndex] : _player;
 	private bool IsLocalTurn => _activeMage == LocalMage;
 
@@ -335,11 +376,14 @@ public partial class Main : Node3D
 
 		if (@event is InputEventKey { Pressed: true, Echo: false, Keycode: Key.Escape })
 		{
-			ToggleInGameSettings();
+			if (_characterSelectMenu.Visible)
+				CloseCharacterSelect();
+			else
+				ToggleInGameSettings();
 			return;
 		}
 
-		if (_settingsMenu.Visible)
+		if (_settingsMenu.Visible || _characterSelectMenu.Visible)
 			return;
 
 		if (@event is InputEventMouseMotion motion)
@@ -364,6 +408,7 @@ public partial class Main : Node3D
 	public override void _Process(double delta)
 	{
 		var step = (float)delta;
+		UpdateMainMenuBackgroundAnimation(step);
 		_localMageMovedThisFrame = false;
 		_localViewOverride = MageController.ViewOverride.Auto;
 
@@ -374,7 +419,7 @@ public partial class Main : Node3D
 			return;
 		}
 
-		if (_settingsMenu.Visible)
+		if (_settingsMenu.Visible || _characterSelectMenu.Visible)
 		{
 			UpdateUi();
 			UpdateMageSpriteViews();
@@ -391,7 +436,9 @@ public partial class Main : Node3D
 		UpdateCamera(step);
 		UpdateProjectileWaitWatchdog(step);
 		ProcessScatterSplitInput();
+		CheckScatterGreaseCollisions();
 		ProcessGhostSpearToggleInput();
+		ProcessMayaChakramInput();
 
 		if (!_waitingForProjectile && !_matchOver)
 		{
@@ -406,6 +453,7 @@ public partial class Main : Node3D
 		UpdateUi();
 		UpdateAimIndicator();
 		UpdateMageSpriteViews();
+		UpdateEnemySilhouettes();
 		_mouseDelta = Vector2.Zero;
 	}
 
@@ -483,6 +531,9 @@ public partial class Main : Node3D
 		var move = InputVector("move_left", "move_right", "move_forward", "move_back");
 		move += LeftStick();
 		move = move.Length() > 1.0f ? move.Normalized() : move;
+		_currentMoveSpeed = move != Vector2.Zero
+			? Mathf.MoveToward(_currentMoveSpeed, MoveSpeed, MoveAcceleration * delta)
+			: 0.0f;
 
 		_localViewOverride = ViewOverrideFromMovement(move);
 
@@ -510,8 +561,8 @@ public partial class Main : Node3D
 			var movementRemaining = Mathf.Max(0.0f, movementBudget - _movementSpentThisTurn);
 			if (movementRemaining > 0.0f)
 			{
-				var distance = Mathf.Min(MoveSpeed * ChillMovementModifier(localMage) * delta, movementRemaining);
-				var desiredPosition = ClampToArena(localMage.GlobalPosition + direction * distance);
+				var distance = Mathf.Min(_currentMoveSpeed * ChillMovementModifier(localMage) * GreaseMovementModifier(localMage) * delta, movementRemaining);
+				var desiredPosition = ClampToFallSafetyBounds(localMage.GlobalPosition + direction * distance);
 				var desiredGround = SampleTerrainHeight(desiredPosition);
 
 				if (!_localGrounded || desiredGround <= localMage.GlobalPosition.Y + MaxStepUp)
@@ -665,6 +716,13 @@ public partial class Main : Node3D
 			return;
 		}
 
+		if (_activeMage.Class == MageClass.Dalia && HasDaliaSword(_activeMage))
+		{
+			_selectedWeapon = _rng.Randf() < 0.55f ? WeaponType.Meteor : WeaponType.Inferno;
+			FireSelectedWeapon(1.0f);
+			return;
+		}
+
 		_selectedWeapon = WeaponType.Spark;
 		if (!TryCalculateNpcShot(_activeMage, _targetMage, out var shotYaw, out var shotPitch, out var shotPower))
 		{
@@ -690,33 +748,39 @@ public partial class Main : Node3D
 		bestPitch = 35.0f;
 		bestPower = 0.65f;
 		var bestScore = float.MaxValue;
+		var horizontalDistance = new Vector2(toTarget.X, toTarget.Z).Length();
+		var spawnHeight = shooter.Muzzle.GlobalPosition.Y + 0.28f;
+		var heightDelta = targetPoint.Y - spawnHeight;
 
-		for (var yawOffset = -12.0f; yawOffset <= 12.01f; yawOffset += 2.0f)
+		for (var pitch = 20.0f; pitch <= 64.01f; pitch += 4.0f)
 		{
-			for (var pitch = 12.0f; pitch <= 69.01f; pitch += 3.0f)
-			{
-				for (var power = 0.28f; power <= 1.001f; power += 0.05f)
-				{
-					var score = ScoreNpcTrajectory(shooter, targetPoint, baseYaw + yawOffset, pitch, power);
-					if (score >= bestScore)
-						continue;
+			if (!TryEstimateNpcPower(horizontalDistance, heightDelta, pitch, out var power))
+				continue;
 
-					bestScore = score;
-					bestYaw = baseYaw + yawOffset;
-					bestPitch = pitch;
-					bestPower = power;
-				}
+			for (var yawOffset = -7.0f; yawOffset <= 7.01f; yawOffset += 2.0f)
+			{
+				var score = ScoreNpcTrajectory(shooter, targetPoint, baseYaw + yawOffset, pitch, power);
+				if (score >= bestScore)
+					continue;
+
+				bestScore = score;
+				bestYaw = baseYaw + yawOffset;
+				bestPitch = pitch;
+				bestPower = power;
 			}
 		}
+
+		if (bestScore == float.MaxValue)
+			return false;
 
 		var coarseYaw = bestYaw;
 		var coarsePitch = bestPitch;
 		var coarsePower = bestPower;
-		for (var yawOffset = -2.0f; yawOffset <= 2.001f; yawOffset += 0.4f)
+		for (var yawOffset = -1.5f; yawOffset <= 1.501f; yawOffset += 0.5f)
 		{
-			for (var pitchOffset = -3.0f; pitchOffset <= 3.001f; pitchOffset += 0.6f)
+			for (var pitchOffset = -2.0f; pitchOffset <= 2.001f; pitchOffset += 1.0f)
 			{
-				for (var powerOffset = -0.05f; powerOffset <= 0.0501f; powerOffset += 0.01f)
+				for (var powerOffset = -0.025f; powerOffset <= 0.0251f; powerOffset += 0.0125f)
 				{
 					var yaw = coarseYaw + yawOffset;
 					var pitch = Mathf.Clamp(coarsePitch + pitchOffset, 8.0f, 75.0f);
@@ -735,6 +799,32 @@ public partial class Main : Node3D
 
 		GameDebugLog.Info("NPC", $"Trajectory solution distance={Mathf.Sqrt(bestScore):0.00} yaw={bestYaw:0.00} pitch={bestPitch:0.00} power={bestPower:0.000}");
 		return bestScore < 16.0f;
+	}
+
+	private static bool TryEstimateNpcPower(float horizontalDistance, float heightDelta, float pitchDegrees, out float power01)
+	{
+		power01 = 0.0f;
+		if (horizontalDistance < 0.25f)
+			return false;
+
+		var pitch = Mathf.DegToRad(pitchDegrees);
+		var cosine = Mathf.Cos(pitch);
+		var verticalRoom = horizontalDistance * Mathf.Tan(pitch) - heightDelta;
+		var denominator = 2.0f * cosine * cosine * verticalRoom;
+		if (denominator <= 0.001f)
+			return false;
+
+		var speedSquared = ProjectileGravity * horizontalDistance * horizontalDistance / denominator;
+		if (speedSquared <= 0.0f)
+			return false;
+
+		var speed = Mathf.Sqrt(speedSquared);
+		if (speed < MinPower || speed > MaxPower)
+			return false;
+
+		var curvedPower = Mathf.Clamp((speed - MinPower) / (MaxPower - MinPower), 0.0f, 1.0f);
+		power01 = Mathf.Pow(curvedPower, 1.0f / PowerCurveExponent);
+		return true;
 	}
 
 	private float ScoreNpcTrajectory(MageController shooter, Vector3 targetPoint, float yawDegrees, float pitchDegrees, float power01)
@@ -771,8 +861,8 @@ public partial class Main : Node3D
 		if (horizontalWind.LengthSquared() < 0.001f || horizontalVelocity.LengthSquared() < 0.001f)
 			return;
 
-		var influence01 = Mathf.Clamp(horizontalWind.Length() / 6.4f, 0.0f, 1.0f);
-		var maxTurn = Mathf.DegToRad(30.0f) * influence01 * delta;
+		var influence01 = Mathf.Clamp(horizontalWind.Length() / 5.8f, 0.0f, 1.0f);
+		var maxTurn = Mathf.DegToRad(36.0f) * influence01 * delta;
 		var speed = horizontalVelocity.Length();
 		var currentDirection = horizontalVelocity.Normalized();
 		var targetDirection = horizontalWind.Normalized();
@@ -962,6 +1052,10 @@ public partial class Main : Node3D
 
 			return FindUsableKaoriBind(_activeMage) != null;
 		}
+		if (skill.Pattern is SkillPattern.DaliaDash or SkillPattern.DaliaRecall)
+			return HasDaliaSword(_activeMage);
+		if (skill.Pattern == SkillPattern.DaliaMelee)
+			return _activeMage.Class == MageClass.Dalia && _daliaMeleeUsesThisTurn < DaliaMeleeChargesPerTurn;
 
 		return true;
 	}
@@ -977,7 +1071,10 @@ public partial class Main : Node3D
 		}
 
 		if (IsLocalTurn)
+		{
 			_lastLocalPower01 = Mathf.Clamp(power01, 0.0f, 1.0f);
+			CaptureLastLocalAimGhost();
+		}
 
 		if (_networkEnabled && !_isHost)
 		{
@@ -1000,7 +1097,7 @@ public partial class Main : Node3D
 			return;
 		}
 		GameDebugLog.Info("FIRE", $"Host/local firing pattern={skill.Pattern} projectileKind={skill.ProjectileKind} damage={skill.Damage} shotsPerTurn={skill.ShotsPerTurn}");
-		if (_shotsRemainingInTurn <= 0)
+		if (_shotsRemainingInTurn <= 0 && skill.Pattern != SkillPattern.DaliaMelee)
 			_shotsRemainingInTurn = skill.ShotsPerTurn;
 
 		FireSkillByPattern(skill, power01);
@@ -1027,6 +1124,24 @@ public partial class Main : Node3D
 			case SkillPattern.PoisonPool:
 				SpawnTrackedProjectile(_activeMage, _selectedWeapon, skill.ProjectileKind, skill.Damage, ProjectileSpawnPosition(_activeMage, forward), forward * power, false);
 				break;
+			case SkillPattern.DaliaDash:
+				UseDaliaDash(_activeMage, skill.Damage);
+				break;
+			case SkillPattern.DaliaRecall:
+				UseDaliaRecall(_activeMage, skill.Damage);
+				break;
+			case SkillPattern.DaliaMelee:
+				UseDaliaMelee(_activeMage, skill.Damage);
+				break;
+			case SkillPattern.MayaTwinCurve:
+				SpawnMayaTwinCurve(_activeMage, power01, skill.Damage);
+				break;
+			case SkillPattern.MayaGroundRoller:
+				SpawnMayaGroundRoller(_activeMage, power01, skill.Damage);
+				break;
+			case SkillPattern.MayaOrbit:
+				SpawnMayaOrbit(_activeMage, power01, skill.Damage);
+				break;
 			case SkillPattern.ScatterShot:
 				SpawnTrackedProjectile(_activeMage, _selectedWeapon, skill.ProjectileKind, skill.Damage, ProjectileSpawnPosition(_activeMage, forward), forward * power, false);
 				break;
@@ -1037,6 +1152,103 @@ public partial class Main : Node3D
 				SpawnTrackedProjectile(_activeMage, _selectedWeapon, skill.ProjectileKind, skill.Damage, ProjectileSpawnPosition(_activeMage, forward), velocity, skill.AllowsWallBounce);
 				break;
 		}
+	}
+
+	private void SpawnMayaTwinCurve(MageController owner, float power01, int damage)
+	{
+		_mayaConvergenceHits.Clear();
+		var followedChakram = SpawnMayaChakram(owner, ChakramProjectile.TravelMode.TwinCurve, power01, -1.0f, damage);
+		SpawnMayaChakram(owner, ChakramProjectile.TravelMode.TwinCurve, power01, 1.0f, damage);
+		_cinematicCameraTarget = followedChakram;
+		_cinematicCameraVelocity = followedChakram.Forward * CalculateShotPower(power01);
+	}
+
+	private void SpawnMayaGroundRoller(MageController owner, float power01, int damage)
+	{
+		var roller = SpawnMayaChakram(owner, ChakramProjectile.TravelMode.GroundRoller, power01, 1.0f, damage);
+		_activeMayaRoller = roller;
+		if (owner != LocalMage)
+		{
+			GetTree().CreateTimer(2.4).Timeout += () =>
+			{
+				if (GodotObject.IsInstanceValid(roller))
+					roller.Reverse();
+			};
+		}
+	}
+
+	private void SpawnMayaOrbit(MageController owner, float power01, int damage)
+	{
+		SpawnMayaChakram(owner, ChakramProjectile.TravelMode.Orbit, power01, -1.0f, damage);
+		SpawnMayaChakram(owner, ChakramProjectile.TravelMode.Orbit, power01, 1.0f, damage);
+	}
+
+	private ChakramProjectile SpawnMayaChakram(MageController owner, ChakramProjectile.TravelMode mode, float power01, float side, int damage)
+	{
+		var launch = LaunchDirection(owner);
+		var forward = mode == ChakramProjectile.TravelMode.TwinCurve
+			? launch.Normalized()
+			: new Vector3(launch.X, 0.0f, launch.Z).Normalized();
+		if (forward.LengthSquared() < 0.001f)
+			forward = Vector3.Forward;
+
+		var chakram = new ChakramProjectile
+		{
+			Name = $"MayaChakram{mode}",
+			OwnerMage = owner,
+			Targets = _mages,
+			GroundHeightProvider = SampleTerrainHeight,
+			Mode = mode,
+			Forward = forward,
+			Power01 = Mathf.Clamp(power01, 0.0f, 1.0f),
+			Side = side,
+			IgnoreOwnerTeam = _selectedMatchMode == MatchMode.Teams,
+			GlobalPosition = owner.GlobalPosition + Vector3.Up * 1.05f + forward * 0.55f
+		};
+		chakram.HitMage += (source, target) => ResolveMayaChakramHit(source, owner, target, mode, damage);
+		chakram.Completed += OnMayaChakramCompleted;
+		AddChild(chakram);
+		_pendingProjectilesInShot++;
+		return chakram;
+	}
+
+	private void ResolveMayaChakramHit(ChakramProjectile source, MageController owner, MageController target, ChakramProjectile.TravelMode mode, int baseDamage)
+	{
+		var damage = baseDamage;
+		if (mode == ChakramProjectile.TravelMode.TwinCurve && source.IsAtConvergence)
+		{
+			var hits = _mayaConvergenceHits.TryGetValue(target, out var current) ? current + 1 : 1;
+			_mayaConvergenceHits[target] = hits;
+			if (hits == 2)
+				damage += 4;
+		}
+
+		target.TakeDamage(damage);
+		owner.RegisterHit(_selectedWeapon);
+		SpawnHitEffects(target.GlobalPosition + Vector3.Up, damage, ProjectileKind.MayaChakram);
+		GameDebugLog.Info("MAYA", $"Chakram hit mode={mode} target={target.DisplayName} damage={damage}");
+		TryFinishMatch();
+		BroadcastNetworkState();
+	}
+
+	private void OnMayaChakramCompleted(ChakramProjectile chakram)
+	{
+		if (_activeMayaRoller == chakram)
+			_activeMayaRoller = null;
+		if (_cinematicCameraTarget == chakram)
+			_cinematicCameraTarget = null;
+		FinishResolvedProjectile();
+	}
+
+	private void ProcessMayaChakramInput()
+	{
+		if (_activeMayaRoller == null || !GodotObject.IsInstanceValid(_activeMayaRoller) || _activeMayaRoller.OwnerMage != LocalMage)
+			return;
+
+		if (Input.IsActionJustPressed("jump"))
+			_activeMayaRoller.Jump();
+		if (Input.IsActionJustPressed("enter_aim"))
+			_activeMayaRoller.Reverse();
 	}
 
 	private void SpawnIceMarkerProjectile(Vector3 forward, float power, SkillDefinition skill)
@@ -1275,7 +1487,7 @@ public partial class Main : Node3D
 
 		var hitMage = directMarkerHit != null && directMarkerHit.IsAlive && !AreAllies(owner, directMarkerHit)
 			? directMarkerHit
-			: FindMageInSplash(impactPosition, 1.15f, owner);
+			: null;
 		var damage = MageDefinitions.Get(owner.Class).Skill(weapon).Damage * 5;
 		GameDebugLog.Info("MARKER_STORM", $"ResolveIceMarkerStorm hitMage={(hitMage?.DisplayName ?? "none")} direct={(hitMage == directMarkerHit)} damage={damage}");
 		if (hitMage != null)
@@ -1283,11 +1495,11 @@ public partial class Main : Node3D
 			hitMage.TakeDamage(damage);
 			ApplyChillStacks(owner, hitMage, 2);
 			owner.RegisterHit(weapon);
-			SpawnHitEffects(impactPosition, damage);
+			SpawnHitEffects(impactPosition, damage, ProjectileKind.IceMarker);
 		}
 		else
 		{
-			SpawnExplosionSplash(impactPosition);
+			SpawnProjectileImpactVisual(impactPosition, ProjectileKind.IceMarker);
 		}
 
 		if (_networkEnabled && _isHost)
@@ -1302,27 +1514,6 @@ public partial class Main : Node3D
 		CompletePendingProjectileWithoutImpact();
 		GameDebugLog.Info("MARKER_STORM", $"ResolveIceMarkerStorm end pending={_pendingProjectilesInShot} waiting={_waitingForProjectile}");
 		GameDebugLog.Checkpoint("STORM_RESOLVED", $"hitMage={(hitMage?.DisplayName ?? "none")} damage={(hitMage != null ? damage : 0)} pending={_pendingProjectilesInShot} waiting={_waitingForProjectile}");
-	}
-
-	private MageController? FindMageInSplash(Vector3 impactPosition, float radius, MageController owner, bool includeAllies = false)
-	{
-		MageController? best = null;
-		var bestDistance = float.MaxValue;
-		foreach (var mage in _mages)
-		{
-			if (mage == owner || !mage.IsAlive || (!includeAllies && AreAllies(owner, mage)))
-				continue;
-
-			var probe = mage.GlobalPosition + Vector3.Up * 1.0f;
-			var distance = probe.DistanceTo(impactPosition);
-			if (distance > radius || distance >= bestDistance)
-				continue;
-
-			best = mage;
-			bestDistance = distance;
-		}
-
-		return best;
 	}
 
 	private void QueueDelayedProjectile(MageController owner, WeaponType weapon, ProjectileKind kind, int damage, Vector3 spawn, Vector3 velocity, double delaySeconds)
@@ -1461,6 +1652,8 @@ public partial class Main : Node3D
 		};
 		AddChild(projectile);
 		projectile.Resolved += OnProjectileResolved;
+		if (kind == ProjectileKind.DaliaSword)
+			projectile.PiercedMage += OnDaliaSwordPiercedMage;
 		_activeProjectile = projectile;
 		if (countPending)
 			_pendingProjectilesInShot++;
@@ -1475,6 +1668,19 @@ public partial class Main : Node3D
 		}
 
 		return projectile;
+	}
+
+	private void OnDaliaSwordPiercedMage(Projectile projectile, MageController? hitMage)
+	{
+		if (hitMage == null || !hitMage.IsAlive)
+			return;
+
+		hitMage.TakeDamage(projectile.Damage);
+		projectile.OwnerMage.RegisterHit(projectile.Weapon);
+		SpawnDamageText(hitMage.GlobalPosition + Vector3.Up * 1.45f, projectile.Damage);
+		GameDebugLog.Info("DALIA", $"Thrown sword pierced target={hitMage.DisplayName} damage={projectile.Damage}");
+		TryFinishMatch();
+		BroadcastNetworkState();
 	}
 
 	private bool ShouldProjectileIgnoreOwnerTeam(ProjectileKind kind)
@@ -1532,13 +1738,13 @@ public partial class Main : Node3D
 				impactDamage = projectile.Damage;
 				hitMage.TakeDamage(impactDamage);
 				projectile.OwnerMage.RegisterHit(projectile.Weapon);
-				SpawnHitEffects(projectile.GlobalPosition, impactDamage);
+				SpawnHitEffects(projectile.GlobalPosition, impactDamage, projectile.Kind);
 			}
 
 			SpawnPoisonPool(projectile.GlobalPosition, projectile.OwnerMage, projectile.Damage);
 			if (_networkEnabled && _isHost)
 			{
-				Rpc(nameof(ClientSpawnPoisonPool), projectile.GlobalPosition.X, projectile.GlobalPosition.Y, projectile.GlobalPosition.Z);
+				Rpc(nameof(ClientSpawnPoisonPool), _mages.IndexOf(projectile.OwnerMage), projectile.Damage, projectile.GlobalPosition.X, projectile.GlobalPosition.Y, projectile.GlobalPosition.Z);
 				Rpc(nameof(ClientResolveProjectile), projectile.GlobalPosition.X, projectile.GlobalPosition.Y, projectile.GlobalPosition.Z, impactDamage);
 			}
 
@@ -1556,6 +1762,21 @@ public partial class Main : Node3D
 			}
 
 			FinishProjectileShot();
+			return;
+		}
+
+		if (projectile.Kind == ProjectileKind.DaliaSword)
+		{
+			SpawnProjectileImpactVisual(projectile.GlobalPosition, ProjectileKind.DaliaSword);
+			SpawnPersistentDaliaSword(projectile.OwnerMage, projectile.GlobalPosition, projectile.LinearVelocity);
+			if (_networkEnabled && _isHost)
+			{
+				var ownerIndex = _mages.IndexOf(projectile.OwnerMage);
+				Rpc(nameof(ClientSpawnDaliaSword), ownerIndex, projectile.GlobalPosition.X, projectile.GlobalPosition.Y, projectile.GlobalPosition.Z, projectile.LinearVelocity.X, projectile.LinearVelocity.Y, projectile.LinearVelocity.Z);
+				Rpc(nameof(ClientResolveProjectile), projectile.GlobalPosition.X, projectile.GlobalPosition.Y, projectile.GlobalPosition.Z, -1);
+			}
+
+			FinishResolvedProjectile();
 			return;
 		}
 
@@ -1601,11 +1822,11 @@ public partial class Main : Node3D
 			ApplyBurnFromProjectile(projectile, hitMage);
 			ApplyChillFromProjectile(projectile, hitMage);
 			projectile.OwnerMage.RegisterHit(projectile.Weapon);
-			SpawnHitEffects(projectile.GlobalPosition, projectile.Damage);
+			SpawnHitEffects(projectile.GlobalPosition, projectile.Damage, projectile.Kind);
 		}
 		else
 		{
-			SpawnExplosionSplash(projectile.GlobalPosition);
+			SpawnProjectileImpactVisual(projectile.GlobalPosition, projectile.Kind);
 		}
 
 		var splashDamage = ApplyProjectileSplashDamage(projectile, hitMage);
@@ -1675,14 +1896,6 @@ public partial class Main : Node3D
 			case ProjectileKind.FireBounce:
 				radius = 1.85f;
 				damage = 10;
-				return true;
-			case ProjectileKind.IceShard:
-				radius = 1.25f;
-				damage = 4;
-				return true;
-			case ProjectileKind.ScatterFragment:
-				radius = 0.85f;
-				damage = 2;
 				return true;
 			default:
 				radius = 0.0f;
@@ -1789,6 +2002,19 @@ public partial class Main : Node3D
 		return MovementBudgetPerTurn * ChillMovementModifier(mage);
 	}
 
+	private float GreaseMovementModifier(MageController mage)
+	{
+		foreach (var pool in _poisonPools)
+		{
+			if (pool.RoundsRemaining <= 0)
+				continue;
+			var offset = new Vector2(mage.GlobalPosition.X - pool.Position.X, mage.GlobalPosition.Z - pool.Position.Z);
+			if (offset.Length() <= pool.Radius)
+				return GreaseMoveSpeedMultiplier;
+		}
+		return 1.0f;
+	}
+
 	private bool IsLightningVulnerable(MageController mage)
 	{
 		return GetChillStacks(mage) > 0;
@@ -1843,23 +2069,23 @@ public partial class Main : Node3D
 		var flameMaterial = new ParticleProcessMaterial
 		{
 			Direction = Vector3.Up,
-			Spread = 48.0f,
-			InitialVelocityMin = 0.65f,
-			InitialVelocityMax = 1.75f,
-			Gravity = new Vector3(0.0f, 0.35f, 0.0f),
-			ScaleMin = 0.35f,
-			ScaleMax = 1.25f,
-			Color = new Color(1.0f, 0.28f, 0.04f, 0.86f)
+			Spread = 78.0f,
+			InitialVelocityMin = 2.2f,
+			InitialVelocityMax = 4.8f,
+			Gravity = new Vector3(0.0f, -4.2f, 0.0f),
+			ScaleMin = 0.55f,
+			ScaleMax = 1.35f,
+			Color = new Color(1.0f, 0.46f, 0.04f, 0.94f)
 		};
 
 		var particles = new GpuParticles3D
 		{
-			Name = "BurnFlames",
+			Name = "BurnSparks",
 			Position = new Vector3(0.0f, 0.72f, 0.0f),
-			Amount = 44,
-			Lifetime = 0.72,
+			Amount = 34,
+			Lifetime = 0.46,
 			Emitting = true,
-			DrawPass1 = new SphereMesh { Radius = 0.045f, Height = 0.09f },
+			DrawPass1 = new BoxMesh { Size = new Vector3(0.025f, 0.16f, 0.025f) },
 			ProcessMaterial = flameMaterial
 		};
 		root.AddChild(particles);
@@ -2054,22 +2280,22 @@ public partial class Main : Node3D
 		Rpc(nameof(ClientApplyChillState), mageIndex, GetChillStacks(mage));
 	}
 
-	private void SpawnPoisonPool(Vector3 impactPosition, MageController owner, int damagePerRound)
+	private void SpawnPoisonPool(Vector3 impactPosition, MageController owner, int baseDamage)
 	{
 		var position = ClampToArena(impactPosition);
 		position.Y = SampleTeleportLandingHeight(position);
 		const float radius = 3.2f;
 		const int rounds = 3;
-		_poisonPools.Add(new PoisonPoolState(position, owner, damagePerRound, radius, rounds));
-		SpawnPoisonPoolVisual(position, radius);
-		GameDebugLog.Info("POISON", $"Pool spawned owner={owner.DisplayName}/{owner.Class} position={GameDebugLog.V(position)} damage={damagePerRound} radius={radius:0.0} rounds={rounds}");
+		var visual = SpawnPoisonPoolVisual(position, radius);
+		_poisonPools.Add(new PoisonPoolState(position, owner, baseDamage * 2 + 4, radius, rounds, visual));
+		GameDebugLog.Info("GREASE", $"Pool spawned owner={owner.DisplayName}/{owner.Class} position={GameDebugLog.V(position)} slow={GreaseMoveSpeedMultiplier:0.00} radius={radius:0.0} rounds={rounds}");
 	}
 
-	private void SpawnPoisonPoolVisual(Vector3 position, float radius)
+	private Node3D SpawnPoisonPoolVisual(Vector3 position, float radius)
 	{
 		var pool = new MeshInstance3D
 		{
-			Name = "PoisonPool",
+			Name = "GreasePool",
 			Mesh = new CylinderMesh
 			{
 				TopRadius = radius,
@@ -2083,20 +2309,18 @@ public partial class Main : Node3D
 
 		var material = new StandardMaterial3D
 		{
-			AlbedoColor = new Color(0.24f, 0.9f, 0.12f, 0.42f),
+			AlbedoColor = new Color(0.34f, 0.22f, 0.07f, 0.62f),
 			EmissionEnabled = true,
-			Emission = new Color(0.18f, 0.88f, 0.08f),
-			EmissionEnergyMultiplier = 1.9f,
+			Emission = new Color(0.25f, 0.13f, 0.025f),
+			EmissionEnergyMultiplier = 0.75f,
 			Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
 			ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded
 		};
 		pool.MaterialOverride = material;
 
 		var tween = CreateTween();
-		tween.SetParallel(true);
 		tween.TweenProperty(pool, "scale", new Vector3(1.08f, 1.0f, 1.08f), 0.55f).SetTrans(Tween.TransitionType.Sine).SetEase(Tween.EaseType.Out);
-		TweenMaterialAlpha(tween, material, 0.0f, 9.0f, 7.5f);
-		tween.Finished += pool.QueueFree;
+		return pool;
 	}
 
 	private bool ApplyPoisonPoolsOnTurnStart(MageController mage)
@@ -2113,16 +2337,9 @@ public partial class Main : Node3D
 			if (distance > pool.Radius)
 				continue;
 
-			mage.TakeDamage(pool.DamagePerRound);
-			SpawnDamageText(mage.GlobalPosition + Vector3.Up * 1.35f, pool.DamagePerRound);
-			GameDebugLog.Info("POISON", $"Turn start tick hit={mage.DisplayName}/{mage.Class} damage={pool.DamagePerRound} roundsLeft={pool.RoundsRemaining}");
-
-			if (!mage.IsAlive)
-				break;
+			GameDebugLog.Info("GREASE", $"Turn start slow target={mage.DisplayName}/{mage.Class} multiplier={GreaseMoveSpeedMultiplier:0.00} roundsLeft={pool.RoundsRemaining}");
 		}
 
-		TryFinishMatch();
-		BroadcastNetworkState();
 		return mage.IsAlive;
 	}
 
@@ -2132,8 +2349,76 @@ public partial class Main : Node3D
 		{
 			_poisonPools[i].RoundsRemaining--;
 			if (_poisonPools[i].RoundsRemaining <= 0)
+			{
+				if (GodotObject.IsInstanceValid(_poisonPools[i].Visual))
+					_poisonPools[i].Visual.QueueFree();
 				_poisonPools.RemoveAt(i);
+			}
 		}
+	}
+
+	private void ClearAllGreasePools()
+	{
+		foreach (var pool in _poisonPools)
+		{
+			if (GodotObject.IsInstanceValid(pool.Visual))
+				pool.Visual.QueueFree();
+		}
+		_poisonPools.Clear();
+	}
+
+	private void CheckScatterGreaseCollisions()
+	{
+		if (_poisonPools.Count == 0 || (_networkEnabled && !_isHost))
+			return;
+
+		foreach (var node in GetTree().GetNodesInGroup("projectiles"))
+		{
+			if (node is not Projectile projectile ||
+				projectile.Kind is not (ProjectileKind.ScatterArrow or ProjectileKind.ScatterFragment))
+				continue;
+
+			for (var i = _poisonPools.Count - 1; i >= 0; i--)
+			{
+				var pool = _poisonPools[i];
+				var horizontal = new Vector2(projectile.GlobalPosition.X - pool.Position.X, projectile.GlobalPosition.Z - pool.Position.Z);
+				if (horizontal.Length() > pool.Radius || Mathf.Abs(projectile.GlobalPosition.Y - pool.Position.Y) > 1.4f)
+					continue;
+
+				ExplodeGreasePool(i);
+			}
+		}
+	}
+
+	private void ExplodeGreasePool(int poolIndex)
+	{
+		if (poolIndex < 0 || poolIndex >= _poisonPools.Count)
+			return;
+
+		var pool = _poisonPools[poolIndex];
+		_poisonPools.RemoveAt(poolIndex);
+		if (GodotObject.IsInstanceValid(pool.Visual))
+			pool.Visual.QueueFree();
+
+		const float explosionRadius = 4.4f;
+		SpawnProjectileImpactVisual(pool.Position + Vector3.Up * 0.2f, ProjectileKind.FireMeteor);
+		foreach (var mage in _mages)
+		{
+			if (!mage.IsAlive || mage == pool.Owner || AreAllies(pool.Owner, mage))
+				continue;
+			var distance = new Vector2(mage.GlobalPosition.X - pool.Position.X, mage.GlobalPosition.Z - pool.Position.Z).Length();
+			if (distance > explosionRadius)
+				continue;
+			mage.TakeDamage(pool.ExplosionDamage);
+			pool.Owner.RegisterHit(WeaponType.Meteor);
+			SpawnDamageText(mage.GlobalPosition + Vector3.Up * 1.35f, pool.ExplosionDamage);
+		}
+
+		GameDebugLog.Info("GREASE", $"Pool ignited position={GameDebugLog.V(pool.Position)} damage={pool.ExplosionDamage} radius={explosionRadius:0.0}");
+		if (_networkEnabled && _isHost)
+			Rpc(nameof(ClientExplodeGreasePool), pool.Position.X, pool.Position.Y, pool.Position.Z);
+		TryFinishMatch();
+		BroadcastNetworkState();
 	}
 
 	private void SpawnScatterFragments(MageController owner, Vector3 impactPosition, Vector3 incomingVelocity)
@@ -2163,7 +2448,7 @@ public partial class Main : Node3D
 	private void ResolveKaoriKnockback(Projectile projectile, MageController? hitMage)
 	{
 		var impact = projectile.GlobalPosition;
-		SpawnExplosionSplash(impact);
+		SpawnProjectileImpactVisual(impact, projectile.Kind);
 		if (hitMage != null && hitMage.IsAlive)
 		{
 			hitMage.TakeDamage(projectile.Damage);
@@ -2184,9 +2469,9 @@ public partial class Main : Node3D
 		var impact = projectile.GlobalPosition;
 		var target = hitMage != null && hitMage.IsAlive && hitMage != projectile.OwnerMage
 			? hitMage
-			: FindMageInSplash(impact, 2.1f, projectile.OwnerMage, true);
+			: null;
 
-		SpawnExplosionSplash(impact);
+		SpawnProjectileImpactVisual(impact, projectile.Kind);
 		if (target != null)
 		{
 			if (!AreAllies(projectile.OwnerMage, target) && projectile.Damage > 0)
@@ -2217,7 +2502,7 @@ public partial class Main : Node3D
 		{
 			hitMage.TakeDamage(damage);
 			projectile.OwnerMage.RegisterHit(projectile.Weapon);
-			SpawnHitEffects(impact, damage);
+			SpawnHitEffects(impact, damage, projectile.Kind);
 
 			if (projectile.Kind == ProjectileKind.HeavySpear)
 			{
@@ -2231,7 +2516,7 @@ public partial class Main : Node3D
 		}
 		else if (projectile.Kind != ProjectileKind.GhostSpear)
 		{
-			SpawnExplosionSplash(impact);
+			SpawnProjectileImpactVisual(impact, projectile.Kind);
 		}
 
 		if (_networkEnabled && _isHost)
@@ -2324,7 +2609,7 @@ public partial class Main : Node3D
 
 		direction = direction.Normalized();
 		var start = target.GlobalPosition;
-		var desired = ClampToArena(start + direction * distance);
+		var desired = ClampToFallSafetyBounds(start + direction * distance);
 		var hitWall = false;
 
 		var query = PhysicsRayQueryParameters3D.Create(start + Vector3.Up * 0.75f, desired + Vector3.Up * 0.75f, 1);
@@ -2337,7 +2622,7 @@ public partial class Main : Node3D
 			desired = hitPosition.AsVector3() - direction * 0.78f;
 		}
 
-		desired = ClampToArena(desired);
+		desired = ClampToFallSafetyBounds(desired);
 		desired.Y = SampleTerrainHeight(desired);
 		AnimateMageKnockback(target, desired);
 
@@ -2358,7 +2643,7 @@ public partial class Main : Node3D
 				return;
 
 			mage.GlobalPosition = targetPosition;
-			if (IsInPitHole(targetPosition))
+			if (IsInPitHole(targetPosition) || IsOutsideArena(targetPosition))
 				KillMageByPit(mage);
 
 			if (_networkEnabled && _isHost)
@@ -2368,7 +2653,7 @@ public partial class Main : Node3D
 
 	private void CheckPitFalls()
 	{
-		if (_pitHoles.Count == 0 || _matchOver || (_networkEnabled && !_isHost))
+		if (_matchOver || (_networkEnabled && !_isHost))
 			return;
 
 		foreach (var mage in _mages)
@@ -2376,9 +2661,14 @@ public partial class Main : Node3D
 			if (!mage.IsAlive)
 				continue;
 
-			if (IsInPitHole(mage.GlobalPosition))
+			if (IsInPitHole(mage.GlobalPosition) || IsOutsideArena(mage.GlobalPosition))
 				KillMageByPit(mage);
 		}
+	}
+
+	private static bool IsOutsideArena(Vector3 position)
+	{
+		return new Vector2(position.X, position.Z).Length() >= ArenaFallEdge;
 	}
 
 	private bool IsInPitHole(Vector3 position)
@@ -2414,11 +2704,13 @@ public partial class Main : Node3D
 
 		_fallingMages.Add(mage);
 		var start = mage.GlobalPosition;
+		var fellFromEdge = IsOutsideArena(start);
 		var pitCenter = TryGetPitHole(start, out var pit)
 			? new Vector3(pit.Center.X, start.Y, pit.Center.Y)
 			: start;
-		var bottom = new Vector3(pitCenter.X, -PitDepth + 0.4f, pitCenter.Z);
-		GameDebugLog.Info("PIT", $"Mage falling into pit mage={mage.DisplayName}/{mage.Class} from={GameDebugLog.V(start)} bottom={GameDebugLog.V(bottom)}");
+		var fallTargetY = fellFromEdge ? -18.0f : -PitDepth + 0.4f;
+		var bottom = new Vector3(pitCenter.X, fallTargetY, pitCenter.Z);
+		GameDebugLog.Info("PIT", $"Mage falling {(fellFromEdge ? "from arena edge" : "into pit")} mage={mage.DisplayName}/{mage.Class} from={GameDebugLog.V(start)} bottom={GameDebugLog.V(bottom)}");
 
 		if (_networkEnabled && _isHost)
 			Rpc(nameof(ClientAnimateMagePitFall), _mages.IndexOf(mage), bottom.X, bottom.Y, bottom.Z);
@@ -2434,8 +2726,10 @@ public partial class Main : Node3D
 
 			mage.TakeDamage(mage.Health);
 			SpawnDamageText(bottom + Vector3.Up * 1.55f, 999);
-			ShowTemporaryMatchMessage($"{mage.DisplayName} caiu no buraco", 2.1);
-			GameDebugLog.Info("PIT", $"Mage killed by pit mage={mage.DisplayName}/{mage.Class} position={GameDebugLog.V(mage.GlobalPosition)}");
+			ShowTemporaryMatchMessage(
+				fellFromEdge ? $"{mage.DisplayName} caiu da arena" : $"{mage.DisplayName} caiu no buraco",
+				2.1);
+			GameDebugLog.Info("PIT", $"Mage killed by {(fellFromEdge ? "arena edge" : "pit")} mage={mage.DisplayName}/{mage.Class} position={GameDebugLog.V(mage.GlobalPosition)}");
 			if (!TryFinishMatch() && mage == _activeMage && !_waitingForProjectile)
 				EndTurn();
 			BroadcastNetworkState();
@@ -2602,6 +2896,282 @@ public partial class Main : Node3D
 		_persistentSpears.Add(new PersistentSpearState(owner, root, 2));
 	}
 
+	private void SpawnPersistentDaliaSword(MageController owner, Vector3 impact, Vector3 velocity)
+	{
+		RemoveDaliaSword(owner);
+		var position = ClampToArena(impact);
+		position.Y = SampleTeleportLandingHeight(position) + 0.08f;
+		var root = CreateDaliaSwordVisual("PersistentDaliaSword");
+		AddChild(root);
+		root.GlobalPosition = position;
+		var dir = velocity.LengthSquared() > 0.01f ? velocity.Normalized() : Vector3.Forward;
+		root.LookAt(root.GlobalPosition + dir, Vector3.Up);
+		root.RotateObjectLocal(Vector3.Right, Mathf.DegToRad(90.0f));
+		_daliaSwords[owner] = new DaliaSwordState(owner, root);
+		GameDebugLog.Info("DALIA", $"Sword landed owner={owner.DisplayName} position={GameDebugLog.V(position)}");
+	}
+
+	private static Node3D CreateDaliaSwordVisual(string name)
+	{
+		var root = new Node3D { Name = name };
+		var steel = new StandardMaterial3D
+		{
+			AlbedoColor = new Color(0.82f, 0.88f, 0.96f),
+			Metallic = 0.72f,
+			Roughness = 0.24f
+		};
+		var gold = new StandardMaterial3D
+		{
+			AlbedoColor = new Color(0.96f, 0.62f, 0.16f),
+			EmissionEnabled = true,
+			Emission = new Color(0.72f, 0.28f, 0.04f),
+			EmissionEnergyMultiplier = 1.25f
+		};
+
+		root.AddChild(new MeshInstance3D
+		{
+			Name = "Blade",
+			Position = new Vector3(0.0f, 0.62f, 0.0f),
+			Mesh = new BoxMesh { Size = new Vector3(0.11f, 1.28f, 0.055f) },
+			MaterialOverride = steel
+		});
+		root.AddChild(new MeshInstance3D
+		{
+			Name = "Guard",
+			Position = new Vector3(0.0f, -0.05f, 0.0f),
+			Mesh = new BoxMesh { Size = new Vector3(0.58f, 0.09f, 0.1f) },
+			MaterialOverride = gold
+		});
+		root.AddChild(new MeshInstance3D
+		{
+			Name = "Grip",
+			Position = new Vector3(0.0f, -0.28f, 0.0f),
+			Mesh = new CylinderMesh { TopRadius = 0.055f, BottomRadius = 0.055f, Height = 0.42f, RadialSegments = 8 },
+			MaterialOverride = new StandardMaterial3D { AlbedoColor = new Color(0.18f, 0.07f, 0.035f) }
+		});
+		return root;
+	}
+
+	private bool HasDaliaSword(MageController owner)
+	{
+		return _daliaSwords.TryGetValue(owner, out var sword) && GodotObject.IsInstanceValid(sword.Visual);
+	}
+
+	private void RemoveDaliaSword(MageController owner)
+	{
+		if (!_daliaSwords.TryGetValue(owner, out var sword))
+			return;
+		if (GodotObject.IsInstanceValid(sword.Visual))
+			sword.Visual.QueueFree();
+		_daliaSwords.Remove(owner);
+	}
+
+	private void UseDaliaDash(MageController owner, int damage)
+	{
+		if (!HasDaliaSword(owner) || !_daliaSwords.TryGetValue(owner, out var sword))
+		{
+			_waitingForProjectile = false;
+			return;
+		}
+
+		_pendingProjectilesInShot = 1;
+		var from = owner.GlobalPosition;
+		var destination = ClampToArena(sword.Visual.GlobalPosition);
+		destination.Y = SampleTerrainHeight(destination);
+		var carried = FindEnemiesAlongSegment(owner, from + Vector3.Up, destination + Vector3.Up, 1.15f);
+		var tween = CreateTween();
+		tween.SetParallel(true);
+		tween.TweenProperty(owner, "global_position", destination, 0.62)
+			.SetTrans(Tween.TransitionType.Quart)
+			.SetEase(Tween.EaseType.InOut);
+
+		for (var i = 0; i < carried.Count; i++)
+		{
+			var target = carried[i];
+			var angle = Mathf.Tau * i / Mathf.Max(1, carried.Count);
+			var targetPosition = destination + new Vector3(Mathf.Sin(angle), 0.0f, Mathf.Cos(angle)) * 0.82f;
+			targetPosition.Y = SampleTerrainHeight(targetPosition);
+			tween.TweenProperty(target, "global_position", targetPosition, 0.62)
+				.SetTrans(Tween.TransitionType.Quart)
+				.SetEase(Tween.EaseType.InOut);
+		}
+
+		if (_networkEnabled && _isHost)
+			Rpc(nameof(ClientAnimateDaliaSkill), _mages.IndexOf(owner), (int)SkillPattern.DaliaDash, from.X, from.Y, from.Z, destination.X, destination.Y, destination.Z);
+
+		tween.Finished += () =>
+		{
+			owner.GlobalPosition = destination;
+			RemoveDaliaSword(owner);
+			SpawnDaliaSpinVisual(owner, 0.36f);
+			if (_networkEnabled && _isHost)
+				Rpc(nameof(ClientRemoveDaliaSword), _mages.IndexOf(owner));
+
+			GetTree().CreateTimer(0.3).Timeout += () =>
+			{
+				var hitTargets = new HashSet<MageController>(carried);
+				foreach (var target in _mages)
+				{
+					if (!target.IsAlive || target == owner || AreAllies(owner, target))
+						continue;
+					if (target.GlobalPosition.DistanceTo(destination) <= 2.45f)
+						hitTargets.Add(target);
+				}
+
+				foreach (var target in hitTargets)
+				{
+					if (!target.IsAlive)
+						continue;
+					target.TakeDamage(damage);
+					owner.RegisterHit(WeaponType.Meteor);
+					SpawnDamageText(target.GlobalPosition + Vector3.Up * 1.45f, damage);
+				}
+
+				BroadcastNetworkState();
+				if (!TryFinishMatch())
+					CompletePendingProjectileWithoutImpact();
+			};
+		};
+	}
+
+	private void UseDaliaRecall(MageController owner, int damage)
+	{
+		if (!HasDaliaSword(owner) || !_daliaSwords.TryGetValue(owner, out var sword))
+		{
+			_waitingForProjectile = false;
+			return;
+		}
+
+		_pendingProjectilesInShot = 1;
+		var from = sword.Visual.GlobalPosition;
+		var to = owner.GlobalPosition + Vector3.Up * 1.0f;
+		var targets = FindEnemiesAlongSegment(owner, from, to, 1.05f);
+		foreach (var target in targets)
+		{
+			target.TakeDamage(damage);
+			owner.RegisterHit(WeaponType.Inferno);
+			SpawnDamageText(target.GlobalPosition + Vector3.Up * 1.45f, damage);
+		}
+
+		var visual = sword.Visual;
+		_daliaSwords.Remove(owner);
+		var tween = CreateTween();
+		tween.SetParallel(true);
+		tween.TweenProperty(visual, "global_position", to, 0.48)
+			.SetTrans(Tween.TransitionType.Quart)
+			.SetEase(Tween.EaseType.In);
+		tween.TweenProperty(visual, "rotation_degrees:z", visual.RotationDegrees.Z + 1080.0f, 0.48);
+		if (_networkEnabled && _isHost)
+			Rpc(nameof(ClientAnimateDaliaSkill), _mages.IndexOf(owner), (int)SkillPattern.DaliaRecall, from.X, from.Y, from.Z, to.X, to.Y, to.Z);
+
+		tween.Finished += () =>
+		{
+			if (GodotObject.IsInstanceValid(visual))
+				visual.QueueFree();
+			BroadcastNetworkState();
+			if (!TryFinishMatch())
+				CompletePendingProjectileWithoutImpact();
+		};
+	}
+
+	private void UseDaliaMelee(MageController owner, int damage)
+	{
+		if (owner.Class != MageClass.Dalia || _daliaMeleeUsesThisTurn >= DaliaMeleeChargesPerTurn)
+		{
+			_waitingForProjectile = false;
+			return;
+		}
+
+		_daliaMeleeUsesThisTurn++;
+		_waitingForProjectile = false;
+		_pendingProjectilesInShot = 0;
+		const float radius = 2.75f;
+		var hitCount = 0;
+
+		foreach (var target in _mages)
+		{
+			if (!target.IsAlive || target == owner || AreAllies(owner, target))
+				continue;
+
+			var horizontal = target.GlobalPosition - owner.GlobalPosition;
+			horizontal.Y = 0.0f;
+			if (horizontal.Length() > radius)
+				continue;
+
+			target.TakeDamage(damage);
+			owner.RegisterHit(WeaponType.Utility);
+			SpawnDamageText(target.GlobalPosition + Vector3.Up * 1.45f, damage);
+			hitCount++;
+		}
+
+		SpawnDaliaMeleeVisual(owner);
+		GameDebugLog.Info("DALIA", $"360 melee owner={owner.DisplayName} damage={damage} radius={radius:0.00} targets={hitCount}");
+		if (_networkEnabled && _isHost)
+			Rpc(nameof(ClientPlayDaliaMelee), _mages.IndexOf(owner));
+
+		BroadcastNetworkState();
+		TryFinishMatch();
+	}
+
+	private void SpawnDaliaMeleeVisual(MageController owner)
+	{
+		SpawnDaliaSpinVisual(owner, 0.32f);
+		var ring = new MeshInstance3D
+		{
+			Name = "DaliaMeleeRing",
+			Mesh = new TorusMesh
+			{
+				InnerRadius = 2.35f,
+				OuterRadius = 2.48f,
+				Rings = 48,
+				RingSegments = 10
+			},
+			MaterialOverride = new StandardMaterial3D
+			{
+				AlbedoColor = new Color(0.98f, 0.68f, 0.22f, 0.72f),
+				EmissionEnabled = true,
+				Emission = new Color(1.0f, 0.34f, 0.05f),
+				EmissionEnergyMultiplier = 2.2f,
+				Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+				ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded
+			}
+		};
+		AddChild(ring);
+		ring.GlobalPosition = owner.GlobalPosition + Vector3.Up * 0.12f;
+		var tween = CreateTween();
+		tween.SetParallel(true);
+		tween.TweenProperty(ring, "scale", Vector3.One * 1.12f, 0.32)
+			.SetTrans(Tween.TransitionType.Quad)
+			.SetEase(Tween.EaseType.Out);
+		if (ring.MaterialOverride is StandardMaterial3D material)
+			TweenMaterialAlpha(tween, material, 0.0f, 0.32f);
+		tween.Finished += ring.QueueFree;
+	}
+
+	private List<MageController> FindEnemiesAlongSegment(MageController owner, Vector3 from, Vector3 to, float radius)
+	{
+		var targets = new List<MageController>();
+		foreach (var mage in _mages)
+		{
+			if (!mage.IsAlive || mage == owner || AreAllies(owner, mage))
+				continue;
+			if (DistancePointToSegment(mage.GlobalPosition + Vector3.Up, from, to) <= radius)
+				targets.Add(mage);
+		}
+		return targets;
+	}
+
+	private void SpawnDaliaSpinVisual(MageController owner, float duration)
+	{
+		var visual = CreateDaliaSwordVisual("DaliaSpinSword");
+		owner.AddChild(visual);
+		visual.Position = new Vector3(1.25f, 1.0f, 0.0f);
+		visual.RotationDegrees = new Vector3(0.0f, 0.0f, 90.0f);
+		var tween = CreateTween();
+		tween.TweenProperty(visual, "rotation_degrees:y", 1080.0f, duration);
+		tween.Finished += visual.QueueFree;
+	}
+
 	private void TryUseYamariRecall(MageController owner)
 	{
 		if (!IsLocalTurn || owner.Class != MageClass.Yamari || _yamariRecallUsedThisTurn || _waitingForProjectile || _matchOver)
@@ -2756,6 +3326,16 @@ public partial class Main : Node3D
 		_persistentSpears.Clear();
 	}
 
+	private void ClearAllDaliaSwords()
+	{
+		foreach (var sword in _daliaSwords.Values)
+		{
+			if (GodotObject.IsInstanceValid(sword.Visual))
+				sword.Visual.QueueFree();
+		}
+		_daliaSwords.Clear();
+	}
+
 	private void UpdateLineSegment(MeshInstance3D line, Vector3 from, Vector3 to)
 	{
 		var delta = to - from;
@@ -2791,7 +3371,7 @@ public partial class Main : Node3D
 			var damage = projectile.Damage + bonus;
 			hitMage.TakeDamage(damage);
 			projectile.OwnerMage.RegisterHit(projectile.Weapon);
-			SpawnHitEffects(impact, damage);
+			SpawnHitEffects(impact, damage, projectile.Kind);
 			UpdateNamelessMarkVisual(hitMage, markCount);
 			GameDebugLog.Info("NAMELESS", $"Mark scythe hit target={hitMage.DisplayName}/{hitMage.Class} marks={markCount} damage={damage}");
 
@@ -2800,7 +3380,7 @@ public partial class Main : Node3D
 		}
 		else
 		{
-			SpawnExplosionSplash(impact);
+			SpawnProjectileImpactVisual(impact, projectile.Kind);
 			if (_networkEnabled && _isHost)
 				Rpc(nameof(ClientResolveProjectile), impact.X, impact.Y, impact.Z, 0);
 		}
@@ -2815,7 +3395,7 @@ public partial class Main : Node3D
 		{
 			hitMage.TakeDamage(projectile.Damage);
 			projectile.OwnerMage.RegisterHit(projectile.Weapon);
-			SpawnHitEffects(impact, projectile.Damage);
+			SpawnHitEffects(impact, projectile.Damage, projectile.Kind);
 			ApplyChainRoot(projectile.OwnerMage, hitMage);
 			GameDebugLog.Info("NAMELESS", $"Chains hit target={hitMage.DisplayName}/{hitMage.Class} damage={projectile.Damage}");
 
@@ -2824,7 +3404,7 @@ public partial class Main : Node3D
 		}
 		else
 		{
-			SpawnExplosionSplash(impact);
+			SpawnProjectileImpactVisual(impact, projectile.Kind);
 			if (_networkEnabled && _isHost)
 				Rpc(nameof(ClientResolveProjectile), impact.X, impact.Y, impact.Z, 0);
 		}
@@ -2852,7 +3432,7 @@ public partial class Main : Node3D
 				ClearNamelessMarkVisual(hitMage);
 			}
 			projectile.OwnerMage.RegisterHit(projectile.Weapon);
-			SpawnHitEffects(impact, damage);
+			SpawnHitEffects(impact, damage, projectile.Kind);
 			GameDebugLog.Info("NAMELESS", $"Execute hit target={hitMage.DisplayName}/{hitMage.Class} marks={marks} execute={execute} damage={damage}");
 
 			if (_networkEnabled && _isHost)
@@ -2860,7 +3440,7 @@ public partial class Main : Node3D
 		}
 		else
 		{
-			SpawnExplosionSplash(impact);
+			SpawnProjectileImpactVisual(impact, projectile.Kind);
 			if (_networkEnabled && _isHost)
 				Rpc(nameof(ClientResolveProjectile), impact.X, impact.Y, impact.Z, 0);
 		}
@@ -3004,6 +3584,15 @@ public partial class Main : Node3D
 		SetAimMode(false);
 		ExpireChainsAfterOwnerShot(_activeMage, _shotSequenceId);
 
+		if (_activeMage.Class == MageClass.Dalia && _selectedWeapon == WeaponType.Spark && HasDaliaSword(_activeMage))
+		{
+			_shotsRemainingInTurn = 0;
+			_selectedWeapon = WeaponType.Meteor;
+			GameDebugLog.Info("DALIA", "Thrown sword follow-up unlocked in the same turn");
+			BroadcastNetworkState();
+			return;
+		}
+
 		if (_selectedWeapon == WeaponType.Spark && _shotsRemainingInTurn > 0)
 		{
 			if (IsLocalTurn)
@@ -3097,65 +3686,140 @@ public partial class Main : Node3D
 		return MageDefinitions.Get(_activeMage.Class).TryGetSkill(_selectedWeapon, out skill!);
 	}
 
-	private void SpawnHitEffects(Vector3 impactPosition, int damage)
+	private void SpawnHitEffects(Vector3 impactPosition, int damage, ProjectileKind kind)
 	{
-		SpawnExplosionSplash(impactPosition);
+		SpawnProjectileImpactVisual(impactPosition, kind);
 		SpawnDamageText(impactPosition + Vector3.Up * 1.0f, damage);
 	}
 
-	private void SpawnExplosionSplash(Vector3 position)
+	private void SpawnProjectileImpactVisual(Vector3 position, ProjectileKind kind)
 	{
-		var splash = new Node3D
-		{
-			Name = "ExplosionSplash"
-		};
-		AddChild(splash);
-		splash.GlobalPosition = position;
+		var root = new Node3D { Name = $"Impact{kind}" };
+		AddChild(root);
+		root.GlobalPosition = position;
 
-		var flashMaterial = new StandardMaterial3D
+		switch (kind)
 		{
-			AlbedoColor = new Color(1f, 0.34f, 0.06f, 0.62f),
+			case ProjectileKind.FireSpark:
+				SpawnImpactPulse(root, new Color(1.0f, 0.42f, 0.04f), 1.45f, 0.34f);
+				SpawnImpactFragments(root, new Color(1.0f, 0.2f, 0.02f), 7, 1.45f, 0.82f, true);
+				break;
+			case ProjectileKind.FireMeteor:
+				SpawnImpactPulse(root, new Color(1.0f, 0.16f, 0.015f), 2.35f, 0.46f);
+				SpawnImpactFragments(root, new Color(1.0f, 0.36f, 0.02f), 12, 2.3f, 1.35f, true);
+				break;
+			case ProjectileKind.FireBounce:
+				SpawnImpactPulse(root, new Color(1.0f, 0.04f, 0.015f), 1.85f, 0.4f);
+				SpawnImpactFragments(root, new Color(1.0f, 0.12f, 0.01f), 9, 1.8f, 1.0f, true);
+				break;
+			case ProjectileKind.IceShard:
+			case ProjectileKind.IceMarker:
+				SpawnImpactPulse(root, new Color(0.35f, 0.84f, 1.0f), kind == ProjectileKind.IceMarker ? 2.2f : 1.35f, 0.42f);
+				SpawnImpactFragments(root, new Color(0.58f, 0.94f, 1.0f), kind == ProjectileKind.IceMarker ? 11 : 7, 1.55f, 1.25f, false, true);
+				break;
+			case ProjectileKind.PoisonArrow:
+				SpawnImpactPulse(root, new Color(0.24f, 0.95f, 0.12f), 1.45f, 0.44f);
+				SpawnImpactFragments(root, new Color(0.35f, 1.0f, 0.18f), 6, 1.15f, 0.62f, false);
+				break;
+			case ProjectileKind.Arrow:
+			case ProjectileKind.ScatterArrow:
+			case ProjectileKind.ScatterFragment:
+				SpawnImpactPulse(root, new Color(0.74f, 0.58f, 0.32f), 0.78f, 0.26f);
+				SpawnImpactFragments(root, new Color(0.48f, 0.34f, 0.2f), 5, 0.9f, 0.48f, false);
+				break;
+			case ProjectileKind.DaliaSword:
+				SpawnImpactFragments(root, new Color(0.42f, 0.34f, 0.25f), 9, 1.45f, 0.9f, false);
+				break;
+			case ProjectileKind.MayaChakram:
+				SpawnImpactPulse(root, new Color(0.08f, 0.72f, 1.0f), 0.95f, 0.3f);
+				SpawnImpactFragments(root, new Color(0.54f, 0.9f, 1.0f), 7, 1.05f, 0.62f, true);
+				break;
+			case ProjectileKind.Scythe:
+			case ProjectileKind.DualScythe:
+			case ProjectileKind.ExecutionScythe:
+				SpawnImpactPulse(root, kind == ProjectileKind.ExecutionScythe ? new Color(0.9f, 0.02f, 0.08f) : new Color(0.58f, 0.22f, 0.78f), 1.25f, 0.34f);
+				SpawnImpactFragments(root, new Color(0.25f, 0.08f, 0.34f), 6, 1.15f, 0.72f, false);
+				break;
+			case ProjectileKind.HealerOrb:
+			case ProjectileKind.HealerKnockback:
+			case ProjectileKind.HealerBind:
+			case ProjectileKind.HealerBindPulse:
+				SpawnImpactPulse(root, kind == ProjectileKind.HealerBind ? new Color(0.24f, 1.0f, 0.72f) : new Color(0.42f, 1.0f, 0.28f), 1.55f, 0.42f);
+				break;
+			case ProjectileKind.Spear:
+			case ProjectileKind.HeavySpear:
+			case ProjectileKind.GhostSpear:
+				SpawnImpactPulse(root, kind == ProjectileKind.GhostSpear ? new Color(0.42f, 0.7f, 1.0f) : new Color(0.86f, 0.66f, 0.3f), 1.05f, 0.32f);
+				SpawnImpactFragments(root, new Color(0.38f, 0.29f, 0.2f), 6, 1.0f, 0.58f, false);
+				break;
+			default:
+				SpawnImpactPulse(root, new Color(0.72f, 0.82f, 0.92f), 0.9f, 0.3f);
+				break;
+		}
+
+		GetTree().CreateTimer(0.55).Timeout += root.QueueFree;
+	}
+
+	private void SpawnImpactPulse(Node3D root, Color color, float radius, float duration)
+	{
+		var material = new StandardMaterial3D
+		{
+			AlbedoColor = new Color(color.R, color.G, color.B, 0.7f),
 			EmissionEnabled = true,
-			Emission = new Color(1f, 0.22f, 0.02f),
-			EmissionEnergyMultiplier = 2.8f,
-			Transparency = BaseMaterial3D.TransparencyEnum.Alpha
+			Emission = color,
+			EmissionEnergyMultiplier = 2.0f,
+			Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+			ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded
 		};
-
-		var flash = new MeshInstance3D
+		var pulse = new MeshInstance3D
 		{
-			Mesh = new SphereMesh { Radius = 0.55f, Height = 1.1f },
-			MaterialOverride = flashMaterial
+			Name = "ImpactPulse",
+			Position = Vector3.Up * 0.06f,
+			Mesh = new CylinderMesh { TopRadius = 0.18f, BottomRadius = 0.18f, Height = 0.025f, RadialSegments = 32 },
+			MaterialOverride = material
 		};
-		splash.AddChild(flash);
-
-		var particles = new GpuParticles3D
-		{
-			Name = "FireSplashParticles",
-			Amount = 58,
-			Lifetime = 0.55,
-			OneShot = true,
-			Emitting = true,
-			DrawPass1 = new SphereMesh { Radius = 0.055f, Height = 0.11f },
-			ProcessMaterial = new ParticleProcessMaterial
-			{
-				Direction = Vector3.Up,
-				Spread = 85.0f,
-				InitialVelocityMin = 4.0f,
-				InitialVelocityMax = 10.0f,
-				Gravity = new Vector3(0, -8.0f, 0),
-				ScaleMin = 0.35f,
-				ScaleMax = 1.2f,
-				Color = new Color(1f, 0.36f, 0.06f)
-			}
-		};
-		splash.AddChild(particles);
-
+		root.AddChild(pulse);
 		var tween = CreateTween();
 		tween.SetParallel(true);
-		tween.TweenProperty(flash, "scale", Vector3.One * 3.0f, 0.22f).SetTrans(Tween.TransitionType.Quad).SetEase(Tween.EaseType.Out);
-		TweenMaterialAlpha(tween, flashMaterial, 0.0f, 0.28f);
+		tween.TweenProperty(pulse, "scale", new Vector3(radius / 0.18f, 1.0f, radius / 0.18f), duration)
+			.SetTrans(Tween.TransitionType.Quad)
+			.SetEase(Tween.EaseType.Out);
+		TweenMaterialAlpha(tween, material, 0.0f, duration);
+	}
 
-		GetTree().CreateTimer(0.9).Timeout += splash.QueueFree;
+	private void SpawnImpactFragments(Node3D root, Color color, int count, float spread, float height, bool glowing, bool iceShards = false)
+	{
+		var material = new StandardMaterial3D
+		{
+			AlbedoColor = color,
+			EmissionEnabled = glowing || iceShards,
+			Emission = color,
+			EmissionEnergyMultiplier = glowing ? 2.2f : iceShards ? 1.35f : 0.0f
+		};
+		for (var i = 0; i < count; i++)
+		{
+			var angle = Mathf.Tau * i / Mathf.Max(1, count) + (i % 2) * 0.19f;
+			var direction = new Vector3(Mathf.Sin(angle), 0.0f, Mathf.Cos(angle));
+			var fragment = new MeshInstance3D
+			{
+				Name = iceShards ? "IceShard" : "ImpactDebris",
+				Position = Vector3.Up * 0.08f,
+				RotationDegrees = new Vector3(i * 17.0f, i * 31.0f, i * 23.0f),
+				Mesh = iceShards
+					? new CylinderMesh { TopRadius = 0.0f, BottomRadius = 0.075f, Height = 0.52f, RadialSegments = 5 }
+					: new BoxMesh { Size = new Vector3(0.11f, 0.09f, 0.13f) },
+				MaterialOverride = material
+			};
+			root.AddChild(fragment);
+			var target = direction * spread * (0.62f + (i % 3) * 0.16f) + Vector3.Up * height * (0.72f + (i % 2) * 0.28f);
+			var tween = CreateTween();
+			tween.SetParallel(true);
+			tween.TweenProperty(fragment, "position", target, 0.38)
+				.SetTrans(Tween.TransitionType.Quad)
+				.SetEase(Tween.EaseType.Out);
+			tween.TweenProperty(fragment, "rotation_degrees", fragment.RotationDegrees + new Vector3(120.0f, 180.0f, 90.0f), 0.38);
+			tween.TweenProperty(fragment, "scale", Vector3.One * 0.15f, 0.18).SetDelay(0.3);
+		}
 	}
 
 	private bool TryResolveProjectilePitFall(Projectile projectile)
@@ -3355,9 +4019,11 @@ public partial class Main : Node3D
 		_movementSpentThisTurn = 0.0f;
 		_teleportUsedThisTurn = false;
 		_yamariRecallUsedThisTurn = false;
+		_daliaMeleeUsesThisTurn = 0;
 
 		if (_activeMage == LocalMage)
 		{
+			BeginLocalAimGhostTurn();
 			var position = LocalMage.GlobalPosition;
 			position.Y = SampleTerrainHeight(position);
 			LocalMage.GlobalPosition = position;
@@ -3379,6 +4045,8 @@ public partial class Main : Node3D
 		if (TryFinishMatch())
 			return;
 
+		if (_activeMage == LocalMage)
+			EndLocalAimGhostTurn();
 		ExpireKaoriBindsAfterOwnerTurn(_activeMage);
 		_turnsCompletedThisRound++;
 		if (_turnsCompletedThisRound >= AliveMageCount())
@@ -3424,7 +4092,7 @@ public partial class Main : Node3D
 
 	private void SetWindForRound()
 	{
-		var horizontalStrength = Mathf.Min(0.45f + _roundNumber * 0.28f, 3.2f);
+		var horizontalStrength = Mathf.Min(0.5f + _roundNumber * 0.3f, 3.5f);
 		var verticalStrength = Mathf.Clamp(_rng.RandfRange(-0.18f, 0.18f) * _roundNumber, -1.25f, 1.25f);
 		var angle = _rng.RandfRange(0.0f, Mathf.Tau);
 
@@ -3469,26 +4137,25 @@ public partial class Main : Node3D
 
 	private MageController FindNpcTargetFor(MageController mage)
 	{
-		MageController? bestTarget = null;
-		var bestScore = float.MaxValue;
+		var candidates = new List<MageController>();
 
 		foreach (var candidate in _mages)
 		{
 			if (candidate == mage || !candidate.IsAlive || AreAllies(mage, candidate))
 				continue;
-
-			var distance = mage.GlobalPosition.DistanceTo(candidate.GlobalPosition);
-			var healthScore = candidate.Health * 0.14f;
-			var finishingBonus = candidate.Health <= 25 ? 7.0f : 0.0f;
-			var score = distance + healthScore - finishingBonus;
-			if (score >= bestScore)
-				continue;
-
-			bestScore = score;
-			bestTarget = candidate;
+			candidates.Add(candidate);
 		}
 
-		return bestTarget ?? mage;
+		if (candidates.Count == 0)
+			return mage;
+
+		if (candidates.Count > 1 && _lastNpcTargets.TryGetValue(mage, out var previousTarget))
+			candidates.Remove(previousTarget);
+
+		var target = candidates[_rng.RandiRange(0, candidates.Count - 1)];
+		_lastNpcTargets[mage] = target;
+		GameDebugLog.Info("NPC", $"Target rotation owner={mage.DisplayName} target={target.DisplayName} options={candidates.Count}");
+		return target;
 	}
 
 	private bool TryFinishMatch()
@@ -3642,6 +4309,7 @@ public partial class Main : Node3D
 		_remoteProjectilesInFlight = 0;
 		_shotsRemainingInTurn = 0;
 		_yamariRecallUsedThisTurn = false;
+		_daliaMeleeUsesThisTurn = 0;
 		_turnsCompletedThisRound = 0;
 		_roundNumber = 1;
 		_selectedWeapon = WeaponType.Spark;
@@ -3649,7 +4317,7 @@ public partial class Main : Node3D
 		_cinematicCameraTarget = null;
 		_deathPromptsShown.Clear();
 		_fallingMages.Clear();
-		_poisonPools.Clear();
+		ClearAllGreasePools();
 		_namelessMarks.Clear();
 		ClearAllBurns();
 		ClearAllChills();
@@ -3657,6 +4325,10 @@ public partial class Main : Node3D
 		ClearAllChainRoots();
 		ClearAllKaoriBinds();
 		ClearAllPersistentSpears();
+		ClearAllDaliaSwords();
+		_lastLocalAimOffsets.Clear();
+		_lastAimGhostPending = false;
+		_lastAimGhostVisibleThisTurn = false;
 
 		for (var i = 0; i < _mages.Count; i++)
 		{
@@ -3698,11 +4370,20 @@ public partial class Main : Node3D
 			return;
 		}
 
+		if (_activeMayaRoller != null && GodotObject.IsInstanceValid(_activeMayaRoller) && _activeMayaRoller.IsInsideTree())
+		{
+			UpdateProjectileCamera(delta, _activeMayaRoller.GlobalPosition, _activeMayaRoller.CurrentVelocity);
+			return;
+		}
+
 		if (_cinematicCameraTarget != null && _cinematicCameraTarget.IsInsideTree())
 		{
-			var targetVelocity = _cinematicCameraTarget is ScriptedMarkerProjectile marker
-				? marker.CurrentVelocity
-				: _cinematicCameraVelocity;
+			var targetVelocity = _cinematicCameraTarget switch
+			{
+				ScriptedMarkerProjectile marker => marker.CurrentVelocity,
+				ChakramProjectile chakram => chakram.CurrentVelocity,
+				_ => _cinematicCameraVelocity
+			};
 			if (targetVelocity.LengthSquared() > 0.01f)
 				_cinematicCameraVelocity = targetVelocity;
 
@@ -3727,7 +4408,15 @@ public partial class Main : Node3D
 
 		var desired = target + offset;
 		_camera.GlobalPosition = _camera.GlobalPosition.Lerp(desired, 1.0f - Mathf.Exp(-12.0f * delta));
-		_camera.LookAt(target, Vector3.Up);
+		if (_cameraReturnBlendRemaining > 0.0f)
+		{
+			_cameraReturnBlendRemaining = Mathf.Max(0.0f, _cameraReturnBlendRemaining - delta);
+			SmoothCameraLookAt(target, delta, 14.0f);
+		}
+		else
+		{
+			_camera.LookAt(target, Vector3.Up);
+		}
 	}
 
 	private void UpdateProjectileCamera(float delta, Vector3 projectilePosition, Vector3 velocity)
@@ -3752,7 +4441,7 @@ public partial class Main : Node3D
 		var lookDirection = velocity.Length() > 0.25f ? velocity.Normalized() : -backDirection;
 
 		_camera.GlobalPosition = _camera.GlobalPosition.Lerp(desired, 1.0f - Mathf.Exp(-7.5f * delta));
-		_camera.LookAt(projectilePosition + Vector3.Up * 0.35f + lookDirection * ProjectileCameraLookAhead, Vector3.Up);
+		SmoothCameraLookAt(projectilePosition + Vector3.Up * 0.35f + lookDirection * ProjectileCameraLookAhead, delta, 14.0f);
 	}
 
 	private void StartImpactCameraHold(Vector3 impactPosition)
@@ -3760,6 +4449,7 @@ public partial class Main : Node3D
 		_cinematicCameraTarget = null;
 		_impactCameraPosition = impactPosition;
 		_impactCameraTimeRemaining = 3.0f;
+		_cameraReturnBlendRemaining = 0.0f;
 
 		if (_camera != null)
 		{
@@ -3772,11 +4462,25 @@ public partial class Main : Node3D
 
 	private void UpdateImpactCamera(float delta)
 	{
+		var wasHoldingImpact = _impactCameraTimeRemaining > 0.0f;
 		_impactCameraTimeRemaining = Mathf.Max(0.0f, _impactCameraTimeRemaining - delta);
+		if (wasHoldingImpact && _impactCameraTimeRemaining <= 0.0f)
+			_cameraReturnBlendRemaining = 0.42f;
 
 		var desired = _impactCameraPosition + _impactCameraBackDirection * 12.0f + Vector3.Up * 5.2f;
 		_camera.GlobalPosition = _camera.GlobalPosition.Lerp(desired, 1.0f - Mathf.Exp(-6.0f * delta));
-		_camera.LookAt(_impactCameraPosition + Vector3.Up * 0.75f, Vector3.Up);
+		SmoothCameraLookAt(_impactCameraPosition + Vector3.Up * 0.75f, delta, 10.0f);
+	}
+
+	private void SmoothCameraLookAt(Vector3 target, float delta, float speed)
+	{
+		var current = _camera.GlobalTransform;
+		if (current.Origin.DistanceSquaredTo(target) < 0.0001f)
+			return;
+
+		var desired = current.LookingAt(target, Vector3.Up);
+		var weight = 1.0f - Mathf.Exp(-speed * delta);
+		_camera.GlobalTransform = new Transform3D(current.Basis.Slerp(desired.Basis, weight).Orthonormalized(), current.Origin);
 	}
 
 	private void UpdateMageSpriteViews()
@@ -3791,6 +4495,37 @@ public partial class Main : Node3D
 				mage == LocalMage && !_aimMode && _localMageMovedThisFrame);
 
 		LocalMage.SetSpriteOpacity(_aimMode && IsViewingMageBack(LocalMage) ? 0.48f : 1.0f);
+	}
+
+	private void UpdateEnemySilhouettes()
+	{
+		if (_camera == null || LocalMage == null)
+			return;
+
+		var space = GetWorld3D().DirectSpaceState;
+		foreach (var mage in _mages)
+		{
+			if (mage == LocalMage || !mage.IsAlive || AreAllies(LocalMage, mage))
+			{
+				mage.SetOccludedSilhouette(false);
+				continue;
+			}
+
+			var occluded = false;
+			var bodyProbeHeights = new[] { 0.3f, 0.75f, 1.2f, 1.65f, 2.05f };
+			foreach (var probeHeight in bodyProbeHeights)
+			{
+				var target = mage.GlobalPosition + Vector3.Up * probeHeight;
+				var query = PhysicsRayQueryParameters3D.Create(_camera.GlobalPosition, target, 1);
+				if (space.IntersectRay(query).Count <= 0)
+					continue;
+
+				occluded = true;
+				break;
+			}
+
+			mage.SetOccludedSilhouette(occluded);
+		}
 	}
 
 	private bool IsViewingMageBack(MageController mage)
@@ -3812,27 +4547,129 @@ public partial class Main : Node3D
 	{
 		if (GetNodeOrNull<StaticBody3D>("Floor") != null)
 		{
-			GetNode<StaticBody3D>("Floor").AddToGroup("arena");
-			GetNode<StaticBody3D>("Floor").AddToGroup("floor");
-			GetNode<StaticBody3D>("NorthWall").AddToGroup("walls");
-			GetNode<StaticBody3D>("SouthWall").AddToGroup("walls");
-			GetNode<StaticBody3D>("EastWall").AddToGroup("walls");
-			GetNode<StaticBody3D>("WestWall").AddToGroup("walls");
-			BuildFloorGrid();
-			BuildTerrainFeatures();
+			var existingFloor = GetNode<StaticBody3D>("Floor");
+			existingFloor.AddToGroup("arena");
+			existingFloor.AddToGroup("floor");
+			existingFloor.Position = new Vector3(0.0f, -FloatingIslandDepth * 0.5f, 0.0f);
+			if (existingFloor.GetNodeOrNull<MeshInstance3D>("Mesh") is { } floorMesh)
+			{
+				floorMesh.Visible = false;
+			}
+			if (existingFloor.GetNodeOrNull<CollisionShape3D>("CollisionShape3D") is { } floorCollision)
+				floorCollision.Shape = new CylinderShape3D { Radius = ArenaHalfSize, Height = FloatingIslandDepth };
+			DisableBoundaryWall("NorthWall");
+			DisableBoundaryWall("SouthWall");
+			DisableBoundaryWall("EastWall");
+			DisableBoundaryWall("WestWall");
+			BuildImportedSpaceArena();
 			return;
 		}
 
-		var floor = StaticBox("Floor", new Vector3(0, -0.08f, 0), new Vector3(ArenaHalfSize * 2f, 0.16f, ArenaHalfSize * 2f), new Color(0.18f, 0.22f, 0.18f));
+		var floor = new StaticBody3D
+		{
+			Name = "Floor",
+			Position = new Vector3(0.0f, -FloatingIslandDepth * 0.5f, 0.0f),
+			CollisionLayer = 1,
+			CollisionMask = 4
+		};
 		floor.AddToGroup("arena");
 		floor.AddToGroup("floor");
+		floor.AddChild(new CollisionShape3D
+		{
+			Name = "CollisionShape3D",
+			Shape = new CylinderShape3D { Radius = ArenaHalfSize, Height = FloatingIslandDepth }
+		});
+		AddChild(floor);
 
-		StaticBox("NorthWall", new Vector3(0, 1.6f, -ArenaHalfSize), new Vector3(ArenaHalfSize * 2f, 3.2f, 0.35f), new Color(0.25f, 0.22f, 0.2f)).AddToGroup("walls");
-		StaticBox("SouthWall", new Vector3(0, 1.6f, ArenaHalfSize), new Vector3(ArenaHalfSize * 2f, 3.2f, 0.35f), new Color(0.25f, 0.22f, 0.2f)).AddToGroup("walls");
-		StaticBox("EastWall", new Vector3(ArenaHalfSize, 1.6f, 0), new Vector3(0.35f, 3.2f, ArenaHalfSize * 2f), new Color(0.25f, 0.22f, 0.2f)).AddToGroup("walls");
-		StaticBox("WestWall", new Vector3(-ArenaHalfSize, 1.6f, 0), new Vector3(0.35f, 3.2f, ArenaHalfSize * 2f), new Color(0.25f, 0.22f, 0.2f)).AddToGroup("walls");
-		BuildFloorGrid();
-		BuildTerrainFeatures();
+		BuildImportedSpaceArena();
+	}
+
+	private void BuildImportedSpaceArena()
+	{
+		_hills.Clear();
+		_platforms.Clear();
+		_pitHoles.Clear();
+
+		if (GetNodeOrNull<Node3D>("SpaceArena") == null)
+		{
+			var packedArena = GD.Load<PackedScene>(SpaceArenaScenePath);
+			if (packedArena == null)
+			{
+				GameDebugLog.Warn("ARENA", $"Could not load imported arena at {SpaceArenaScenePath}");
+				return;
+			}
+
+			var arena = packedArena.Instantiate<Node3D>();
+			arena.Name = "SpaceArena";
+			arena.Scale = new Vector3(2.0f, 1.0f, 2.0f);
+			arena.Position = new Vector3(0.0f, -0.18f, 0.0f);
+			DisableImportedPresentationNodes(arena);
+			AddChild(arena);
+			var collisionCount = BuildImportedMeshCollisions(arena);
+			GameDebugLog.Info("ARENA", $"Loaded {SpaceArenaScenePath} with scale={arena.Scale} meshCollisions={collisionCount}");
+		}
+	}
+
+	private static void DisableImportedPresentationNodes(Node node)
+	{
+		if (node is Camera3D camera)
+			camera.Current = false;
+		else if (node is Light3D light)
+			light.Visible = false;
+
+		foreach (var child in node.GetChildren())
+			DisableImportedPresentationNodes(child);
+	}
+
+	private static int BuildImportedMeshCollisions(Node node)
+	{
+		var count = 0;
+		if (node is MeshInstance3D mesh && ShouldCollideWithImportedMesh(mesh.Name.ToString()))
+		{
+			mesh.CreateTrimeshCollision();
+			foreach (var generatedChild in mesh.GetChildren())
+			{
+				if (generatedChild is not StaticBody3D body)
+					continue;
+
+				body.CollisionLayer = 1;
+				body.CollisionMask = 4;
+				body.AddToGroup("arena");
+				if (!mesh.Name.ToString().StartsWith("Arena_Rock_Main", StringComparison.OrdinalIgnoreCase))
+					body.AddToGroup("walls");
+				count++;
+			}
+		}
+
+		// Snapshot the children because CreateTrimeshCollision adds a child above.
+		var children = node.GetChildren();
+		foreach (var child in children)
+		{
+			if (child is StaticBody3D && node is MeshInstance3D)
+				continue;
+			count += BuildImportedMeshCollisions(child);
+		}
+		return count;
+	}
+
+	private static bool ShouldCollideWithImportedMesh(string name)
+	{
+		return name.StartsWith("Arena_Rock_Main", StringComparison.OrdinalIgnoreCase) ||
+			   name.StartsWith("Relief_", StringComparison.OrdinalIgnoreCase) ||
+			   name.StartsWith("Edge_Rock_", StringComparison.OrdinalIgnoreCase) ||
+			   name.StartsWith("Ruin_", StringComparison.OrdinalIgnoreCase) ||
+			   name.StartsWith("Column_", StringComparison.OrdinalIgnoreCase) ||
+			   name.StartsWith("Arch_", StringComparison.OrdinalIgnoreCase);
+	}
+
+	private void DisableBoundaryWall(string name)
+	{
+		if (GetNodeOrNull<StaticBody3D>(name) is not { } wall)
+			return;
+		wall.CollisionLayer = 0;
+		wall.CollisionMask = 0;
+		if (wall.GetNodeOrNull<MeshInstance3D>("Mesh") is { } mesh)
+			mesh.Visible = false;
 	}
 
 	private void BuildTerrainFeatures()
@@ -3841,19 +4678,22 @@ public partial class Main : Node3D
 		_platforms.Clear();
 		_pitHoles.Clear();
 
-		AddHillDefinition(new Vector2(-12, -9), 8.5f, 1.25f);
-		AddHillDefinition(new Vector2(14, 11), 7.0f, 1.05f);
-		AddHillDefinition(new Vector2(2, -22), 6.0f, 0.9f);
-		AddHillDefinition(new Vector2(-26, 18), 5.0f, 0.75f);
+		AddHillDefinition(new Vector2(-12, -9), 9.5f, 1.8f);
+		AddHillDefinition(new Vector2(14, 11), 8.5f, 1.55f);
+		AddHillDefinition(new Vector2(3, -22), 7.5f, 1.25f);
+		AddHillDefinition(new Vector2(-27, 19), 7.0f, 1.1f);
+		AddHillDefinition(new Vector2(31, -27), 6.5f, 1.4f);
+		AddHillDefinition(new Vector2(-36, -20), 8.0f, 1.3f);
+		AddHillDefinition(new Vector2(4, 35), 7.0f, 2.0f);
 
-		AddPlatformDefinition(new Vector3(-8, 1.46f, 18), new Vector3(6.0f, 0.28f, 6.0f));
-		AddPlatformDefinition(new Vector3(20, 1.96f, -14), new Vector3(5.8f, 0.28f, 5.8f));
-		AddPlatformDefinition(new Vector3(32, 2.66f, 9), new Vector3(5.2f, 0.28f, 5.2f));
-		AddPlatformDefinition(new Vector3(-30, 2.26f, -18), new Vector3(6.4f, 0.28f, 5.4f));
-		AddPlatformDefinition(new Vector3(5, 1.66f, 31), new Vector3(5.8f, 0.28f, 6.2f));
-		AddPlatformDefinition(new Vector3(-20, 2.86f, 32), new Vector3(4.8f, 0.28f, 5.2f));
-		AddPlatformDefinition(new Vector3(34, 1.76f, -28), new Vector3(6.2f, 0.28f, 4.8f));
-		AddPlatformDefinition(new Vector3(-42, 2.56f, 4), new Vector3(5.0f, 0.28f, 6.0f));
+		AddPlatformDefinition(new Vector3(-8, 0.8f, 18), new Vector3(4.6f, 1.6f, 4.6f));
+		AddPlatformDefinition(new Vector3(20, 1.05f, -14), new Vector3(4.4f, 2.1f, 4.4f));
+		AddPlatformDefinition(new Vector3(32, 1.4f, 9), new Vector3(4.0f, 2.8f, 4.0f));
+		AddPlatformDefinition(new Vector3(-30, 1.2f, -18), new Vector3(4.8f, 2.4f, 4.8f));
+		AddPlatformDefinition(new Vector3(5, 0.9f, 31), new Vector3(4.4f, 1.8f, 4.4f));
+		AddPlatformDefinition(new Vector3(-20, 1.5f, 32), new Vector3(3.8f, 3.0f, 3.8f));
+		AddPlatformDefinition(new Vector3(34, 0.95f, -28), new Vector3(4.6f, 1.9f, 4.6f));
+		AddPlatformDefinition(new Vector3(-42, 1.35f, 4), new Vector3(4.0f, 2.7f, 4.0f));
 
 		AddPitHoleDefinition(new Vector2(0, -31), 3.3f);
 		AddPitHoleDefinition(new Vector2(-18, 6), 2.8f);
@@ -3869,31 +4709,228 @@ public partial class Main : Node3D
 			CreateHillVisual(root, hill);
 
 		foreach (var platform in _platforms)
-		{
-			var body = StaticBox($"JumpPlatform{platform.Center.X:0}_{platform.Center.Z:0}", platform.Center, platform.Size, new Color(0.28f, 0.31f, 0.24f));
-			RemoveChild(body);
-			root.AddChild(body);
-			body.AddToGroup("arena");
-			body.AddToGroup("platforms");
-		}
+			CreateStoneTower(root, platform);
 
 		foreach (var pit in _pitHoles)
 			CreatePitHoleVisual(root, pit);
 
-		CreateBounceWall(root, "BounceWallNearNpc", new Vector3(30.0f, 1.8f, -8.0f), new Vector3(0.42f, 3.6f, 13.0f));
-		CreateBounceWall(root, "BounceWallMid", new Vector3(-4.0f, 1.7f, -30.0f), new Vector3(15.0f, 3.4f, 0.42f));
-		CreateBounceWall(root, "BounceWallLeft", new Vector3(-34.0f, 1.6f, 12.0f), new Vector3(0.42f, 3.2f, 11.0f));
-		CreateBounceWall(root, "AirBounceWallCenter", new Vector3(5.0f, 7.2f, -5.0f), new Vector3(13.0f, 3.0f, 0.34f));
-		CreateBounceWall(root, "AirBounceWallRight", new Vector3(22.0f, 8.4f, 18.0f), new Vector3(0.34f, 3.2f, 12.0f));
-		CreateBounceWall(root, "AirBounceWallLeft", new Vector3(-24.0f, 6.8f, -18.0f), new Vector3(11.5f, 2.8f, 0.34f));
+		CreateStoneRock(root, "RockNearNpc", new Vector3(30.0f, 1.7f, -8.0f), new Vector3(2.8f, 3.4f, 7.2f), false, 0.0f);
+		CreateStoneRock(root, "RockMid", new Vector3(-4.0f, 1.6f, -30.0f), new Vector3(7.8f, 3.1f, 2.8f), false, 0.0f);
+		CreateStoneRock(root, "RockLeft", new Vector3(-34.0f, 1.5f, 12.0f), new Vector3(2.7f, 3.0f, 6.4f), false, 0.0f);
+		CreateStoneRock(root, "FloatingRockCenter", new Vector3(5.0f, 7.2f, -5.0f), new Vector3(7.6f, 3.2f, 3.1f), true, 0.0f);
+		CreateStoneRock(root, "FloatingRockRight", new Vector3(22.0f, 8.4f, 18.0f), new Vector3(3.0f, 3.5f, 7.0f), true, 0.7f);
+		CreateStoneRock(root, "FloatingRockLeft", new Vector3(-24.0f, 6.8f, -18.0f), new Vector3(7.0f, 3.0f, 3.0f), true, 1.35f);
+
+		var treePositions = new[]
+		{
+			new Vector2(-43.0f, 25.0f),
+			new Vector2(-18.0f, -39.0f),
+			new Vector2(11.0f, -42.0f),
+			new Vector2(43.0f, 13.0f),
+			new Vector2(29.0f, 38.0f),
+			new Vector2(-43.0f, -9.0f),
+			new Vector2(9.0f, 23.0f),
+			new Vector2(-9.0f, 43.0f),
+			new Vector2(38.0f, -12.0f)
+		};
+		for (var i = 0; i < treePositions.Length; i++)
+			CreateArenaTree(root, $"ArenaTree{i + 1:00}", treePositions[i], 0.88f + (i % 3) * 0.12f);
+
+		var groundRocks = new[]
+		{
+			(new Vector2(-15.0f, 28.0f), new Vector3(2.2f, 1.25f, 1.8f)),
+			(new Vector2(15.0f, 38.0f), new Vector3(1.7f, 1.0f, 2.1f)),
+			(new Vector2(43.0f, -23.0f), new Vector3(2.6f, 1.35f, 1.7f)),
+			(new Vector2(-46.0f, 10.0f), new Vector3(1.8f, 1.0f, 2.4f)),
+			(new Vector2(-29.0f, -36.0f), new Vector3(2.4f, 1.4f, 2.0f)),
+			(new Vector2(25.0f, 3.0f), new Vector3(1.8f, 1.15f, 1.6f)),
+			(new Vector2(-6.0f, 10.0f), new Vector3(1.6f, 0.9f, 1.9f)),
+			(new Vector2(7.0f, -11.0f), new Vector3(2.1f, 1.2f, 1.5f)),
+			(new Vector2(-37.0f, 34.0f), new Vector3(2.5f, 1.3f, 2.2f)),
+			(new Vector2(36.0f, 27.0f), new Vector3(1.9f, 1.0f, 1.7f))
+		};
+		for (var i = 0; i < groundRocks.Length; i++)
+			CreateGroundRock(root, $"GroundRock{i + 1:00}", groundRocks[i].Item1, groundRocks[i].Item2);
+
+		CreateStoneRock(root, "FloatingRockNorth", new Vector3(-10.0f, 10.5f, -46.0f), new Vector3(3.8f, 2.2f, 3.0f), true, 0.35f);
+		CreateStoneRock(root, "FloatingRockSouth", new Vector3(13.0f, 9.2f, 45.0f), new Vector3(4.2f, 2.5f, 2.8f), true, 1.0f);
+		CreateStoneRock(root, "FloatingRockEast", new Vector3(46.0f, 7.8f, -2.0f), new Vector3(2.8f, 2.0f, 4.0f), true, 1.65f);
+		CreateStoneRock(root, "FloatingRockWest", new Vector3(-47.0f, 8.8f, 5.0f), new Vector3(3.2f, 2.3f, 3.8f), true, 0.55f);
 	}
 
-	private void CreateBounceWall(Node3D root, string name, Vector3 center, Vector3 size)
+	private void CreateArenaTree(Node3D root, string name, Vector2 center, float scale)
 	{
-		var body = StaticBox(name, center, size, new Color(0.36f, 0.32f, 0.29f));
-		RemoveChild(body);
-		root.AddChild(body);
+		var groundY = SampleTerrainHeight(new Vector3(center.X, 0.0f, center.Y));
+		var body = new StaticBody3D
+		{
+			Name = name,
+			Position = new Vector3(center.X, groundY, center.Y),
+			CollisionLayer = 1,
+			CollisionMask = 4
+		};
 		body.AddToGroup("walls");
+		body.AddToGroup("trees");
+
+		var trunkMaterial = new StandardMaterial3D
+		{
+			AlbedoColor = new Color(0.24f, 0.105f, 0.035f),
+			Roughness = 1.0f
+		};
+		var leafMaterial = new StandardMaterial3D
+		{
+			AlbedoColor = new Color(0.035f, 0.25f + scale * 0.035f, 0.055f),
+			Roughness = 0.96f
+		};
+		body.AddChild(new MeshInstance3D
+		{
+			Name = "Trunk",
+			Position = Vector3.Up * (1.35f * scale),
+			Mesh = new CylinderMesh
+			{
+				BottomRadius = 0.34f * scale,
+				TopRadius = 0.24f * scale,
+				Height = 2.7f * scale,
+				RadialSegments = 8
+			},
+			MaterialOverride = trunkMaterial
+		});
+		body.AddChild(new CollisionShape3D
+		{
+			Position = Vector3.Up * (1.25f * scale),
+			Shape = new CylinderShape3D { Radius = 0.36f * scale, Height = 2.5f * scale }
+		});
+
+		var crownCenters = new[]
+		{
+			new Vector3(0.0f, 3.35f, 0.0f),
+			new Vector3(-0.62f, 3.08f, 0.18f),
+			new Vector3(0.58f, 3.16f, -0.22f),
+			new Vector3(0.08f, 3.75f, 0.12f)
+		};
+		foreach (var crownCenter in crownCenters)
+		{
+			body.AddChild(new MeshInstance3D
+			{
+				Position = crownCenter * scale,
+				Scale = new Vector3(1.25f, 0.92f, 1.12f) * scale,
+				Mesh = new SphereMesh { Radius = 1.0f, Height = 2.0f, RadialSegments = 9, Rings = 5 },
+				MaterialOverride = leafMaterial
+			});
+		}
+
+		root.AddChild(body);
+	}
+
+	private void CreateGroundRock(Node3D root, string name, Vector2 center, Vector3 size)
+	{
+		var groundY = SampleTerrainHeight(new Vector3(center.X, 0.0f, center.Y));
+		var rockCenter = new Vector3(center.X, groundY + size.Y * 0.42f, center.Y);
+		CreateStoneRock(root, name, rockCenter, size, false, 0.0f);
+	}
+
+	private void CreateStoneTower(Node3D root, PlatformDef platform)
+	{
+		var radius = Mathf.Min(platform.Size.X, platform.Size.Z) * 0.5f;
+		var body = new StaticBody3D
+		{
+			Name = $"StoneTower{platform.Center.X:0}_{platform.Center.Z:0}",
+			Position = platform.Center,
+			CollisionLayer = 1,
+			CollisionMask = 4
+		};
+		body.AddToGroup("arena");
+		body.AddToGroup("platforms");
+		body.AddChild(new MeshInstance3D
+		{
+			Mesh = new CylinderMesh
+			{
+				BottomRadius = radius * 1.03f,
+				TopRadius = radius * 0.88f,
+				Height = platform.Size.Y,
+				RadialSegments = 12
+			},
+			MaterialOverride = CreateStoneMaterial()
+		});
+		body.AddChild(new MeshInstance3D
+		{
+			Name = "TopCrown",
+			Position = Vector3.Up * (platform.Size.Y * 0.5f - 0.1f),
+			Mesh = new CylinderMesh
+			{
+				BottomRadius = radius * 0.96f,
+				TopRadius = radius,
+				Height = 0.22f,
+				RadialSegments = 12
+			},
+			MaterialOverride = CreateStoneMaterial(true)
+		});
+		body.AddChild(new CollisionShape3D
+		{
+			Shape = new CylinderShape3D { Radius = radius * 0.9f, Height = platform.Size.Y }
+		});
+		root.AddChild(body);
+	}
+
+	private void CreateStoneRock(Node3D root, string name, Vector3 center, Vector3 size, bool levitates, float phaseDelay)
+	{
+		var body = new StaticBody3D
+		{
+			Name = name,
+			Position = center,
+			CollisionLayer = 1,
+			CollisionMask = 4
+		};
+		body.AddToGroup("walls");
+		body.AddToGroup(levitates ? "floating_rocks" : "rocks");
+
+		var stoneMaterial = CreateStoneMaterial();
+		var pieces = new[]
+		{
+			(Vector3.Zero, new Vector3(0.92f, 0.88f, 0.9f), new Vector3(8.0f, 13.0f, -6.0f)),
+			(new Vector3(size.X * 0.18f, size.Y * 0.12f, -size.Z * 0.12f), new Vector3(0.62f, 0.72f, 0.66f), new Vector3(-12.0f, 4.0f, 19.0f)),
+			(new Vector3(-size.X * 0.2f, -size.Y * 0.08f, size.Z * 0.16f), new Vector3(0.56f, 0.6f, 0.58f), new Vector3(16.0f, -7.0f, 8.0f))
+		};
+		foreach (var piece in pieces)
+		{
+			body.AddChild(new MeshInstance3D
+			{
+				Position = piece.Item1,
+				RotationDegrees = piece.Item3,
+				Scale = new Vector3(
+					size.X * 0.5f * piece.Item2.X,
+					size.Y * 0.5f * piece.Item2.Y,
+					size.Z * 0.5f * piece.Item2.Z),
+				Mesh = new SphereMesh { Radius = 1.0f, Height = 2.0f, RadialSegments = 10, Rings = 6 },
+				MaterialOverride = stoneMaterial
+			});
+		}
+		body.AddChild(new CollisionShape3D
+		{
+			Shape = new BoxShape3D { Size = size * new Vector3(0.72f, 0.78f, 0.72f) }
+		});
+		root.AddChild(body);
+
+		if (!levitates)
+			return;
+
+		var baseY = center.Y;
+		var swayDuration = 1.7f + phaseDelay * 0.24f;
+		var tween = body.CreateTween().SetLoops();
+		tween.TweenProperty(body, "position:y", baseY + 0.34f, swayDuration)
+			.SetTrans(Tween.TransitionType.Sine)
+			.SetEase(Tween.EaseType.InOut);
+		tween.TweenProperty(body, "position:y", baseY - 0.25f, swayDuration)
+			.SetTrans(Tween.TransitionType.Sine)
+			.SetEase(Tween.EaseType.InOut);
+	}
+
+	private static StandardMaterial3D CreateStoneMaterial(bool lighter = false)
+	{
+		return new StandardMaterial3D
+		{
+			AlbedoColor = lighter ? new Color(0.42f, 0.43f, 0.4f) : new Color(0.29f, 0.3f, 0.28f),
+			Roughness = 0.96f
+		};
 	}
 
 	private void AddHillDefinition(Vector2 center, float radius, float height)
@@ -3914,46 +4951,34 @@ public partial class Main : Node3D
 	private void CreatePitHoleVisual(Node3D root, PitHoleDef pit)
 	{
 		var ringMaterial = new StandardMaterial3D { AlbedoColor = new Color(0.07f, 0.055f, 0.045f), Roughness = 0.95f };
-		var voidMaterial = new StandardMaterial3D
-		{
-			AlbedoColor = new Color(0.0f, 0.0f, 0.0f, 0.9f),
-			Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
-			ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded
-		};
 		var wallMaterial = new StandardMaterial3D
 		{
-			AlbedoColor = new Color(0.018f, 0.015f, 0.014f, 0.96f),
+			AlbedoColor = new Color(0.19f, 0.095f, 0.035f),
 			Roughness = 1.0f,
-			Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
 			CullMode = BaseMaterial3D.CullModeEnum.Disabled
 		};
 
 		var marker = new Node3D
 		{
 			Name = $"PitHole{pit.Center.X:0}_{pit.Center.Y:0}",
-			Position = new Vector3(pit.Center.X, 0.025f, pit.Center.Y)
+			Position = new Vector3(pit.Center.X, 0.012f, pit.Center.Y)
 		};
 		root.AddChild(marker);
 
 		marker.AddChild(new MeshInstance3D
 		{
-			Name = "PitVoid",
-			Mesh = new CylinderMesh { TopRadius = pit.Radius, BottomRadius = pit.Radius, Height = 0.035f, RadialSegments = 72 },
-			MaterialOverride = voidMaterial
-		});
-		marker.AddChild(new MeshInstance3D
-		{
 			Name = "PitInnerWall",
-			Position = new Vector3(0.0f, -PitDepth * 0.5f, 0.0f),
-			Mesh = new CylinderMesh { TopRadius = pit.Radius * 0.96f, BottomRadius = pit.Radius * 0.74f, Height = PitDepth, RadialSegments = 72 },
+			Position = new Vector3(0.0f, -FloatingIslandDepth * 0.5f, 0.0f),
+			Mesh = new CylinderMesh
+			{
+				TopRadius = pit.Radius * 0.98f,
+				BottomRadius = pit.Radius * 0.82f,
+				Height = FloatingIslandDepth,
+				RadialSegments = 72,
+				CapTop = false,
+				CapBottom = false
+			},
 			MaterialOverride = wallMaterial
-		});
-		marker.AddChild(new MeshInstance3D
-		{
-			Name = "PitBottom",
-			Position = new Vector3(0.0f, -PitDepth, 0.0f),
-			Mesh = new CylinderMesh { TopRadius = pit.Radius * 0.72f, BottomRadius = pit.Radius * 0.72f, Height = 0.08f, RadialSegments = 72 },
-			MaterialOverride = voidMaterial
 		});
 		marker.AddChild(new MeshInstance3D
 		{
@@ -3983,11 +5008,7 @@ public partial class Main : Node3D
 				TopRadius = hill.Radius * 0.32f,
 				Height = hill.Height
 			},
-			MaterialOverride = new StandardMaterial3D
-			{
-				AlbedoColor = new Color(0.2f, 0.29f, 0.17f),
-				Roughness = 0.9f
-			}
+			MaterialOverride = CreatePixelGrassMaterial()
 		};
 		body.AddChild(mesh);
 		body.AddChild(new CollisionShape3D
@@ -3998,8 +5019,74 @@ public partial class Main : Node3D
 		root.AddChild(body);
 	}
 
+	private static ShaderMaterial CreatePixelGrassMaterial()
+	{
+		var shader = new Shader
+		{
+			Code = """
+				shader_type spatial;
+				render_mode diffuse_lambert, specular_disabled;
+
+				varying vec3 world_position;
+				varying vec3 world_normal;
+
+				float grass_hash(vec2 value) {
+					vec3 p3 = fract(vec3(value.xyx) * 0.1031);
+					p3 += dot(p3, p3.yzx + 33.33);
+					return fract((p3.x + p3.y) * p3.z);
+				}
+
+				void vertex() {
+					world_position = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+					world_normal = normalize(MODEL_NORMAL_MATRIX * NORMAL);
+				}
+
+				void fragment() {
+					float pit_a = distance(world_position.xz, vec2(0.0, -31.0)) - 3.3;
+					float pit_b = distance(world_position.xz, vec2(-18.0, 6.0)) - 2.8;
+					float pit_c = distance(world_position.xz, vec2(18.0, 25.0)) - 3.0;
+					if (min(pit_a, min(pit_b, pit_c)) < 0.0) {
+						discard;
+					}
+
+					if (world_normal.y < 0.48) {
+						float earth_noise = grass_hash(floor(world_position.xz * 1.35 + world_position.yy * 0.7));
+						ALBEDO = mix(vec3(0.12, 0.052, 0.018), vec3(0.28, 0.13, 0.045), earth_noise);
+					} else {
+						vec2 broad_cell = floor(world_position.xz * 0.42);
+						float broad = grass_hash(broad_cell);
+
+						vec2 pixel_cell = floor(world_position.xz * vec2(6.2, 4.4));
+						float pixel = grass_hash(pixel_cell);
+						float accent = grass_hash(pixel_cell + vec2(17.0, 43.0));
+
+						vec3 dark_grass = vec3(0.025, 0.115, 0.032);
+						vec3 base_grass = vec3(0.045, 0.205, 0.052);
+						vec3 mid_grass = vec3(0.075, 0.31, 0.065);
+						vec3 light_grass = vec3(0.14, 0.43, 0.075);
+
+						vec3 color = mix(dark_grass, base_grass, 0.48 + broad * 0.38);
+						if (pixel > 0.72) {
+							color = mix(color, mid_grass, 0.58);
+						}
+						if (pixel > 0.91 && accent > 0.45) {
+							color = mix(color, light_grass, 0.62);
+						}
+
+						ALBEDO = color;
+					}
+					ROUGHNESS = 1.0;
+				}
+				"""
+		};
+		return new ShaderMaterial { Shader = shader };
+	}
+
 	private float SampleTerrainHeight(Vector3 position)
 	{
+		if (TrySampleImportedArenaHeight(position, out var importedHeight))
+			return importedHeight;
+
 		var height = 0.0f;
 		var xz = new Vector2(position.X, position.Z);
 
@@ -4009,9 +5096,7 @@ public partial class Main : Node3D
 			if (distance > hill.Radius)
 				continue;
 
-			var t = 1.0f - distance / hill.Radius;
-			var smooth = t * t * (3.0f - 2.0f * t);
-			height = Mathf.Max(height, hill.Height * smooth);
+			height = Mathf.Max(height, HillSurfaceHeight(hill, distance));
 		}
 
 		foreach (var platform in _platforms)
@@ -4025,6 +5110,9 @@ public partial class Main : Node3D
 
 	private float SampleTeleportLandingHeight(Vector3 position)
 	{
+		if (TrySampleImportedArenaHeight(position, out var importedHeight))
+			return importedHeight;
+
 		var height = 0.0f;
 		var xz = new Vector2(position.X, position.Z);
 
@@ -4034,9 +5122,7 @@ public partial class Main : Node3D
 			if (distance > hill.Radius)
 				continue;
 
-			var t = 1.0f - distance / hill.Radius;
-			var smooth = t * t * (3.0f - 2.0f * t);
-			height = Mathf.Max(height, hill.Height * smooth);
+			height = Mathf.Max(height, HillSurfaceHeight(hill, distance));
 		}
 
 		foreach (var platform in _platforms)
@@ -4046,6 +5132,35 @@ public partial class Main : Node3D
 		}
 
 		return height;
+	}
+
+	private bool TrySampleImportedArenaHeight(Vector3 position, out float height)
+	{
+		height = 0.0f;
+		if (GetNodeOrNull<Node3D>("SpaceArena") == null || !IsInsideTree())
+			return false;
+
+		var rayStart = new Vector3(position.X, 32.0f, position.Z);
+		var rayEnd = new Vector3(position.X, -6.0f, position.Z);
+		var query = PhysicsRayQueryParameters3D.Create(rayStart, rayEnd, 1);
+		query.CollideWithAreas = false;
+		query.CollideWithBodies = true;
+		var hit = GetWorld3D().DirectSpaceState.IntersectRay(query);
+		if (!hit.TryGetValue("position", out var hitPosition))
+			return false;
+
+		height = hitPosition.AsVector3().Y;
+		return true;
+	}
+
+	private static float HillSurfaceHeight(HillDef hill, float distanceFromCenter)
+	{
+		var topRadius = hill.Radius * 0.32f;
+		if (distanceFromCenter <= topRadius)
+			return hill.Height;
+
+		var slopeWidth = Mathf.Max(0.001f, hill.Radius - topRadius);
+		return hill.Height * Mathf.Clamp((hill.Radius - distanceFromCenter) / slopeWidth, 0.0f, 1.0f);
 	}
 
 	private Vector3 ClampTeleportTargetForMage(MageController mage, Vector3 requestedTarget)
@@ -4074,7 +5189,7 @@ public partial class Main : Node3D
 
 		var material = new StandardMaterial3D
 		{
-			AlbedoColor = new Color(0.45f, 0.55f, 0.48f, 0.38f),
+			AlbedoColor = new Color(0.48f, 0.66f, 0.5f, 0.055f),
 			ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
 			Transparency = BaseMaterial3D.TransparencyEnum.Alpha
 		};
@@ -4098,6 +5213,118 @@ public partial class Main : Node3D
 				MaterialOverride = material
 			};
 			grid.AddChild(zLine);
+		}
+	}
+
+	private void BuildGrassBlocks(Node3D root)
+	{
+		if (root.GetNodeOrNull<MultiMeshInstance3D>("GrassBlocks") != null)
+			return;
+
+		const float spacing = 0.48f;
+		const int extent = 122;
+		var instanceCount = 0;
+		for (var gx = -extent; gx <= extent; gx++)
+		{
+			for (var gz = -extent; gz <= extent; gz++)
+			{
+				if (GrassHash01(gx, gz, 0) < 0.52f)
+					continue;
+				var x = gx * spacing + (GrassHash01(gx, gz, 1) - 0.5f) * 0.2f;
+				var z = gz * spacing + (GrassHash01(gx, gz, 2) - 0.5f) * 0.2f;
+				if (CanPlaceGrassBlock(x, z))
+					instanceCount++;
+			}
+		}
+
+		var material = new StandardMaterial3D
+		{
+			AlbedoColor = Colors.White,
+			VertexColorUseAsAlbedo = true,
+			Roughness = 0.96f
+		};
+		var multiMesh = new MultiMesh
+		{
+			TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
+			UseColors = true,
+			Mesh = new BoxMesh
+			{
+				Size = new Vector3(1.0f, 0.007f, 1.0f),
+				Material = material
+			},
+			InstanceCount = instanceCount
+		};
+
+		var index = 0;
+		for (var gx = -extent; gx <= extent; gx++)
+		{
+			for (var gz = -extent; gz <= extent; gz++)
+			{
+				if (GrassHash01(gx, gz, 0) < 0.52f)
+					continue;
+
+				var x = gx * spacing + (GrassHash01(gx, gz, 1) - 0.5f) * 0.2f;
+				var z = gz * spacing + (GrassHash01(gx, gz, 2) - 0.5f) * 0.2f;
+				if (!CanPlaceGrassBlock(x, z))
+					continue;
+
+				var width = Mathf.Lerp(0.055f, 0.16f, GrassHash01(gx, gz, 3));
+				var length = Mathf.Lerp(0.1f, 0.38f, GrassHash01(gx, gz, 4));
+				var yaw = GrassHash01(gx, gz, 5) > 0.5f ? 0.0f : Mathf.Pi * 0.5f;
+				yaw += (GrassHash01(gx, gz, 6) - 0.5f) * 0.24f;
+				var position = new Vector3(x, 0.0f, z);
+				position.Y = SampleTeleportLandingHeight(position) + 0.0035f;
+				var basis = new Basis(Vector3.Up, yaw).Scaled(new Vector3(width, 1.0f, length));
+				multiMesh.SetInstanceTransform(index, new Transform3D(basis, position));
+				multiMesh.SetInstanceColor(index, GrassBlockColor(GrassHash01(gx, gz, 7)));
+				index++;
+			}
+		}
+
+		var grass = new MultiMeshInstance3D
+		{
+			Name = "GrassBlocks",
+			Multimesh = multiMesh,
+			CastShadow = GeometryInstance3D.ShadowCastingSetting.Off
+		};
+		root.AddChild(grass);
+	}
+
+	private bool CanPlaceGrassBlock(float x, float z)
+	{
+		if (Mathf.Abs(x) >= ArenaHalfSize - 1.0f || Mathf.Abs(z) >= ArenaHalfSize - 1.0f)
+			return false;
+		var point = new Vector2(x, z);
+		foreach (var pit in _pitHoles)
+		{
+			if (point.DistanceTo(pit.Center) <= pit.Radius * 1.12f)
+				return false;
+		}
+		return true;
+	}
+
+	private static Color GrassBlockColor(float value)
+	{
+		if (value < 0.16f)
+			return new Color(0.025f, 0.13f, 0.025f);
+		if (value < 0.46f)
+			return new Color(0.035f, 0.18f, 0.03f);
+		if (value < 0.76f)
+			return new Color(0.05f, 0.23f, 0.035f);
+		if (value < 0.94f)
+			return new Color(0.075f, 0.28f, 0.04f);
+		return new Color(0.13f, 0.34f, 0.045f);
+	}
+
+	private static float GrassHash01(int x, int z, int salt)
+	{
+		unchecked
+		{
+			var hash = (uint)(x * 73856093) ^ (uint)(z * 19349663) ^ (uint)(salt * 83492791);
+			hash ^= hash >> 13;
+			hash *= 1274126177u;
+			hash ^= hash >> 16;
+			return (hash & 0x00ffffffu) / 16777215.0f;
 		}
 	}
 
@@ -4132,39 +5359,85 @@ public partial class Main : Node3D
 		if (_camera.GetParent() == null)
 			AddChild(_camera);
 
-		if (GetNodeOrNull<DirectionalLight3D>("Sun") != null)
-			return;
-
-		AddChild(new DirectionalLight3D
+		var sun = GetNodeOrNull<DirectionalLight3D>("Sun");
+		if (sun == null)
 		{
-			Name = "Sun",
-			RotationDegrees = new Vector3(-48, 35, 0),
-			LightEnergy = 1.5f
-		});
+			sun = new DirectionalLight3D { Name = "Sun" };
+			AddChild(sun);
+		}
+		sun.RotationDegrees = new Vector3(-58.0f, 34.0f, -8.0f);
+		sun.LightEnergy = 1.8f;
+		sun.LightColor = new Color(0.68f, 0.82f, 1.0f);
+		sun.ShadowEnabled = true;
+		sun.DirectionalShadowMaxDistance = 90.0f;
 
-		AddChild(new WorldEnvironment
+		var celestialFill = GetNodeOrNull<DirectionalLight3D>("CelestialFill");
+		if (celestialFill == null)
 		{
-			Environment = new Godot.Environment
+			celestialFill = new DirectionalLight3D { Name = "CelestialFill" };
+			AddChild(celestialFill);
+		}
+		celestialFill.RotationDegrees = new Vector3(38.0f, -118.0f, 12.0f);
+		celestialFill.LightEnergy = 0.62f;
+		celestialFill.LightColor = new Color(0.72f, 0.22f, 1.0f);
+		celestialFill.ShadowEnabled = false;
+
+		var worldEnvironment = GetNodeOrNull<WorldEnvironment>("WorldEnvironment");
+		if (worldEnvironment == null)
+		{
+			worldEnvironment = new WorldEnvironment { Name = "WorldEnvironment" };
+			AddChild(worldEnvironment);
+		}
+		var environment = worldEnvironment.Environment ??= new Godot.Environment();
+		var panorama = ResourceLoader.Exists(SpaceSkyPanoramaPath)
+			? GD.Load<Texture2D>(SpaceSkyPanoramaPath)
+			: null;
+		if (panorama != null)
+		{
+			environment.Sky = new Sky
 			{
-				BackgroundMode = Godot.Environment.BGMode.Color,
-				BackgroundColor = new Color(0.04f, 0.05f, 0.07f),
-				AmbientLightSource = Godot.Environment.AmbientSource.Color,
-				AmbientLightColor = new Color(0.45f, 0.48f, 0.55f)
-			}
-		});
+				RadianceSize = Sky.RadianceSizeEnum.Size512,
+				SkyMaterial = new PanoramaSkyMaterial
+				{
+					Panorama = panorama,
+					Filter = true,
+					EnergyMultiplier = 0.72f
+				}
+			};
+			environment.BackgroundMode = Godot.Environment.BGMode.Sky;
+			environment.AmbientLightSource = Godot.Environment.AmbientSource.Sky;
+		}
+		else
+		{
+			environment.BackgroundMode = Godot.Environment.BGMode.Color;
+			environment.BackgroundColor = new Color(0.004f, 0.006f, 0.025f);
+			environment.AmbientLightSource = Godot.Environment.AmbientSource.Color;
+		}
+
+		environment.BackgroundEnergyMultiplier = 0.78f;
+		environment.AmbientLightColor = new Color(0.24f, 0.34f, 0.62f);
+		environment.AmbientLightEnergy = 0.48f;
+		environment.GlowEnabled = true;
+		environment.GlowNormalized = true;
+		environment.GlowIntensity = 0.86f;
+		environment.GlowStrength = 1.12f;
+		environment.GlowBloom = 0.08f;
+		environment.TonemapMode = Godot.Environment.ToneMapper.Filmic;
+		environment.TonemapExposure = 1.08f;
+		environment.TonemapWhite = 2.2f;
 	}
 
 	private void BuildMages()
 	{
-		_player = GetNodeOrNull<MageController>("PlayerMage") ?? new MageController { Name = "PlayerMage", Position = new Vector3(-24.0f, 0.0f, 0.0f) };
-		var mage2 = GetNodeOrNull<MageController>("NpcMage") ?? new MageController { Name = "NpcMage", Position = new Vector3(25.5f, 0.0f, -8.0f) };
-		var mage3 = GetNodeOrNull<MageController>("Mage3") ?? new MageController { Name = "Mage3", Position = new Vector3(0.0f, 0.0f, -24.0f) };
-		var mage4 = GetNodeOrNull<MageController>("Mage4") ?? new MageController { Name = "Mage4", Position = new Vector3(0.0f, 0.0f, 24.0f) };
+		_player = GetNodeOrNull<MageController>("PlayerMage") ?? new MageController { Name = "PlayerMage", Position = new Vector3(-18.0f, 0.0f, 0.0f) };
+		var mage2 = GetNodeOrNull<MageController>("NpcMage") ?? new MageController { Name = "NpcMage", Position = new Vector3(18.0f, 0.0f, 0.0f) };
+		var mage3 = GetNodeOrNull<MageController>("Mage3") ?? new MageController { Name = "Mage3", Position = new Vector3(0.0f, 0.0f, -18.0f) };
+		var mage4 = GetNodeOrNull<MageController>("Mage4") ?? new MageController { Name = "Mage4", Position = new Vector3(0.0f, 0.0f, 18.0f) };
 
-		_player.Position = new Vector3(-24.0f, 0.0f, 0.0f);
-		mage2.Position = new Vector3(25.5f, 0.0f, -8.0f);
-		mage3.Position = new Vector3(0.0f, 0.0f, -24.0f);
-		mage4.Position = new Vector3(0.0f, 0.0f, 24.0f);
+		_player.Position = new Vector3(-18.0f, 0.0f, 0.0f);
+		mage2.Position = new Vector3(18.0f, 0.0f, 0.0f);
+		mage3.Position = new Vector3(0.0f, 0.0f, -18.0f);
+		mage4.Position = new Vector3(0.0f, 0.0f, 18.0f);
 
 		_player.Team = 0;
 		_player.IsPlayerControlled = true;
@@ -4244,7 +5517,7 @@ public partial class Main : Node3D
 		};
 		_characterSelectMenu.AddChild(center);
 
-		var panel = CreateMenuPanel(new Vector2(1380, 720));
+		var panel = CreateMenuPanel(new Vector2(1480, 790));
 		center.AddChild(panel);
 
 		var margin = new MarginContainer();
@@ -4284,9 +5557,9 @@ public partial class Main : Node3D
 		_characterTeamRosterLabel.CustomMinimumSize = new Vector2(0, 58);
 		box.AddChild(_characterTeamRosterLabel);
 
-		var choices = new HBoxContainer();
-		choices.Alignment = BoxContainer.AlignmentMode.Center;
-		choices.AddThemeConstantOverride("separation", 12);
+		var choices = new GridContainer { Columns = 4 };
+		choices.AddThemeConstantOverride("h_separation", 16);
+		choices.AddThemeConstantOverride("v_separation", 16);
 		box.AddChild(choices);
 
 		foreach (var definition in MageDefinitions.All)
@@ -4297,7 +5570,7 @@ public partial class Main : Node3D
 		}
 
 		var backButton = new Button { Text = "Voltar", CustomMinimumSize = new Vector2(0, 38) };
-		backButton.Pressed += ShowMainMenu;
+		backButton.Pressed += CloseCharacterSelect;
 		box.AddChild(backButton);
 	}
 
@@ -4307,7 +5580,7 @@ public partial class Main : Node3D
 		var button = new Button
 		{
 			Text = "",
-			CustomMinimumSize = new Vector2(198, 330),
+			CustomMinimumSize = new Vector2(190, 270),
 			ClipContents = false
 		};
 
@@ -4333,7 +5606,7 @@ public partial class Main : Node3D
 		{
 			Texture = texture,
 			MouseFilter = Control.MouseFilterEnum.Ignore,
-			CustomMinimumSize = new Vector2(174, 246),
+			CustomMinimumSize = new Vector2(166, 188),
 			ExpandMode = TextureRect.ExpandModeEnum.FitHeightProportional,
 			StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered
 		};
@@ -4341,7 +5614,7 @@ public partial class Main : Node3D
 
 		var name = new Label
 		{
-			Text = string.IsNullOrWhiteSpace(subtitle) ? title : $"{title}\n{subtitle}",
+			Text = title,
 			MouseFilter = Control.MouseFilterEnum.Ignore,
 			HorizontalAlignment = HorizontalAlignment.Center,
 			VerticalAlignment = VerticalAlignment.Center,
@@ -4442,9 +5715,27 @@ public partial class Main : Node3D
 		};
 		canvas.AddChild(_mainMenu);
 
+		_mainMenuBackgroundFrames.Clear();
+		const string staticBackgroundPath = "res://assets/backgrounds/bg1.png";
+		if (ResourceLoader.Exists(staticBackgroundPath))
+			_mainMenuBackgroundFrames.Add(GD.Load<Texture2D>(staticBackgroundPath));
+		_mainMenuBackground = new TextureRect
+		{
+			Name = "AnimatedMenuBackground",
+			Texture = _mainMenuBackgroundFrames.Count > 0 ? _mainMenuBackgroundFrames[0] : null,
+			MouseFilter = Control.MouseFilterEnum.Ignore,
+			AnchorLeft = 0.0f,
+			AnchorRight = 1.0f,
+			AnchorTop = 0.0f,
+			AnchorBottom = 1.0f,
+			ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
+			StretchMode = TextureRect.StretchModeEnum.KeepAspectCovered
+		};
+		_mainMenu.AddChild(_mainMenuBackground);
+
 		var backdrop = new ColorRect
 		{
-			Color = new Color(0.015f, 0.018f, 0.024f, 0.84f),
+			Color = new Color(0.015f, 0.018f, 0.024f, 0.32f),
 			AnchorLeft = 0.0f,
 			AnchorRight = 1.0f,
 			AnchorTop = 0.0f,
@@ -4644,16 +5935,13 @@ public partial class Main : Node3D
 		_sfxVolumeSlider.ValueChanged += value => SetBusVolume("SFX", value / 100.0);
 		box.AddChild(_sfxVolumeSlider);
 
-		box.AddChild(new Label { Text = "Trocar personagem de teste" });
-		var characterBar = new HBoxContainer();
-		characterBar.AddThemeConstantOverride("separation", 6);
-		foreach (var definition in MageDefinitions.All)
+		var changeCharacterButton = new Button
 		{
-			var button = new Button { Text = definition.DisplayName, CustomMinimumSize = new Vector2(0, 34) };
-			button.Pressed += () => ChangeLocalCharacterInMatch(definition.Class);
-			characterBar.AddChild(button);
-		}
-		box.AddChild(characterBar);
+			Text = "Trocar personagem",
+			CustomMinimumSize = new Vector2(0, 46)
+		};
+		changeCharacterButton.Pressed += OpenCharacterSelectionFromSettings;
+		box.AddChild(changeCharacterButton);
 
 		var backButton = new Button { Text = "Voltar", CustomMinimumSize = new Vector2(0, 42) };
 		backButton.Pressed += ShowMainMenu;
@@ -4666,6 +5954,21 @@ public partial class Main : Node3D
 		var quitButton = new Button { Text = "Fechar jogo", CustomMinimumSize = new Vector2(0, 42) };
 		quitButton.Pressed += () => GetTree().Quit();
 		box.AddChild(quitButton);
+	}
+
+	private void UpdateMainMenuBackgroundAnimation(float delta)
+	{
+		if (_mainMenuBackground == null || _mainMenuBackgroundFrames.Count <= 1 || !_mainMenu.Visible)
+			return;
+
+		const float secondsPerFrame = 0.12f;
+		_mainMenuBackgroundElapsed += delta;
+		if (_mainMenuBackgroundElapsed < secondsPerFrame)
+			return;
+
+		_mainMenuBackgroundElapsed %= secondsPerFrame;
+		_mainMenuBackgroundFrame = (_mainMenuBackgroundFrame + 1) % _mainMenuBackgroundFrames.Count;
+		_mainMenuBackground.Texture = _mainMenuBackgroundFrames[_mainMenuBackgroundFrame];
 	}
 
 	private void BuildGameHud(CanvasLayer canvas)
@@ -4706,6 +6009,28 @@ public partial class Main : Node3D
 			AnchorBottom = 1.0f
 		};
 		windHud.AddChild(_windGauge);
+
+		_scatterSplitHintLabel = new Label
+		{
+			Name = "ScatterSplitHint",
+			Text = "F  —  ABRIR SCATTER",
+			Visible = false,
+			MouseFilter = Control.MouseFilterEnum.Ignore,
+			HorizontalAlignment = HorizontalAlignment.Center,
+			AnchorLeft = 0.5f,
+			AnchorRight = 0.5f,
+			AnchorTop = 0.0f,
+			AnchorBottom = 0.0f,
+			OffsetLeft = -210.0f,
+			OffsetRight = 210.0f,
+			OffsetTop = 138.0f,
+			OffsetBottom = 184.0f
+		};
+		_scatterSplitHintLabel.AddThemeFontSizeOverride("font_size", 24);
+		_scatterSplitHintLabel.AddThemeColorOverride("font_color", new Color(0.82f, 1.0f, 0.42f));
+		_scatterSplitHintLabel.AddThemeColorOverride("font_outline_color", new Color(0.02f, 0.03f, 0.015f));
+		_scatterSplitHintLabel.AddThemeConstantOverride("outline_size", 8);
+		_gameHud.AddChild(_scatterSplitHintLabel);
 
 		var bottomHud = new VBoxContainer
 		{
@@ -4873,6 +6198,7 @@ public partial class Main : Node3D
 
 	private void ShowMainMenu()
 	{
+		_characterSelectForInMatch = false;
 		_settingsMenu.Visible = false;
 		_characterSelectMenu.Visible = false;
 		if (_gameStarted)
@@ -4888,6 +6214,14 @@ public partial class Main : Node3D
 
 	private void SelectMageClass(MageClass mageClass)
 	{
+		if (_characterSelectForInMatch)
+		{
+			_characterSelectForInMatch = false;
+			_characterSelectMenu.Visible = false;
+			ChangeLocalCharacterInMatch(mageClass);
+			return;
+		}
+
 		_selectedMageClass = mageClass;
 		LocalMage.SetMageClass(mageClass);
 		UpdateSkillSlotLabels();
@@ -4923,12 +6257,44 @@ public partial class Main : Node3D
 
 	private void ShowCharacterSelect(PendingStartAction action)
 	{
+		_characterSelectForInMatch = false;
 		_pendingStartAction = action;
 		ApplyTeamAssignmentsForCurrentMode(false);
 		UpdateTeamSelectionUi();
 		_mainMenu.Visible = false;
 		_settingsMenu.Visible = false;
 		_characterSelectMenu.Visible = true;
+	}
+
+	private void OpenCharacterSelectionFromSettings()
+	{
+		if (!_gameStarted)
+		{
+			ShowCharacterSelect(PendingStartAction.None);
+			return;
+		}
+
+		_characterSelectForInMatch = true;
+		_pendingStartAction = PendingStartAction.None;
+		UpdateTeamSelectionUi();
+		_mainMenu.Visible = false;
+		_settingsMenu.Visible = false;
+		_gameHud.Visible = false;
+		_characterSelectMenu.Visible = true;
+		Input.MouseMode = Input.MouseModeEnum.Visible;
+	}
+
+	private void CloseCharacterSelect()
+	{
+		if (_characterSelectForInMatch)
+		{
+			_characterSelectForInMatch = false;
+			_characterSelectMenu.Visible = false;
+			ShowSettingsMenu();
+			return;
+		}
+
+		ShowMainMenu();
 	}
 
 	private void ExecutePendingStartAction()
@@ -5357,6 +6723,7 @@ public partial class Main : Node3D
 	private void ClientApplyTurn(int activeMageIndex, bool matchOver, float windX, float windY, float windZ, int roundNumber, int selectedWeapon, int shotsRemaining, int matchMode)
 	{
 		var turnChanged = _activeMageIndex != activeMageIndex;
+		var wasLocalTurn = IsLocalTurn;
 		_activeMageIndex = activeMageIndex;
 		_activeMage = _mages[_activeMageIndex];
 		_targetMage = FindTargetFor(_activeMage);
@@ -5369,6 +6736,10 @@ public partial class Main : Node3D
 
 		if (turnChanged)
 		{
+			if (wasLocalTurn)
+				EndLocalAimGhostTurn();
+			if (IsLocalTurn)
+				BeginLocalAimGhostTurn();
 			SetAimMode(false);
 			_charging = false;
 			CancelTeleportTargeting();
@@ -5380,6 +6751,7 @@ public partial class Main : Node3D
 			_activeProjectile = null;
 			_cinematicCameraTarget = null;
 			_yamariRecallUsedThisTurn = false;
+			_daliaMeleeUsesThisTurn = 0;
 		}
 
 		TryContinueLocalSparkShot();
@@ -5488,14 +6860,118 @@ public partial class Main : Node3D
 	}
 
 	[Rpc(MultiplayerApi.RpcMode.Authority)]
-	private void ClientSpawnPoisonPool(float x, float y, float z)
+	private void ClientSpawnPoisonPool(int ownerIndex, int baseDamage, float x, float y, float z)
+	{
+		if (_isHost || ownerIndex < 0 || ownerIndex >= _mages.Count)
+			return;
+
+		var position = new Vector3(x, y, z);
+		SpawnPoisonPool(position, _mages[ownerIndex], baseDamage);
+		GameDebugLog.Info("RPC_CLIENT", $"ClientSpawnGreasePool position={GameDebugLog.V(position)}");
+	}
+
+	[Rpc(MultiplayerApi.RpcMode.Authority)]
+	private void ClientExplodeGreasePool(float x, float y, float z)
 	{
 		if (_isHost)
 			return;
 
 		var position = new Vector3(x, y, z);
-		SpawnPoisonPoolVisual(position, 3.2f);
-		GameDebugLog.Info("RPC_CLIENT", $"ClientSpawnPoisonPool position={GameDebugLog.V(position)}");
+		var bestIndex = -1;
+		var bestDistance = float.MaxValue;
+		for (var i = 0; i < _poisonPools.Count; i++)
+		{
+			var distance = _poisonPools[i].Position.DistanceSquaredTo(position);
+			if (distance >= bestDistance)
+				continue;
+			bestDistance = distance;
+			bestIndex = i;
+		}
+		if (bestIndex >= 0)
+		{
+			if (GodotObject.IsInstanceValid(_poisonPools[bestIndex].Visual))
+				_poisonPools[bestIndex].Visual.QueueFree();
+			_poisonPools.RemoveAt(bestIndex);
+		}
+		SpawnProjectileImpactVisual(position + Vector3.Up * 0.2f, ProjectileKind.FireMeteor);
+	}
+
+	[Rpc(MultiplayerApi.RpcMode.Authority)]
+	private void ClientSpawnDaliaSword(int ownerIndex, float px, float py, float pz, float vx, float vy, float vz)
+	{
+		if (_isHost || ownerIndex < 0 || ownerIndex >= _mages.Count)
+			return;
+
+		SpawnProjectileImpactVisual(new Vector3(px, py, pz), ProjectileKind.DaliaSword);
+		SpawnPersistentDaliaSword(_mages[ownerIndex], new Vector3(px, py, pz), new Vector3(vx, vy, vz));
+	}
+
+	[Rpc(MultiplayerApi.RpcMode.Authority)]
+	private void ClientRemoveDaliaSword(int ownerIndex)
+	{
+		if (_isHost || ownerIndex < 0 || ownerIndex >= _mages.Count)
+			return;
+
+		RemoveDaliaSword(_mages[ownerIndex]);
+	}
+
+	[Rpc(MultiplayerApi.RpcMode.Authority)]
+	private void ClientAnimateDaliaSkill(int ownerIndex, int pattern, float fromX, float fromY, float fromZ, float toX, float toY, float toZ)
+	{
+		if (_isHost || ownerIndex < 0 || ownerIndex >= _mages.Count)
+			return;
+
+		var owner = _mages[ownerIndex];
+		var from = new Vector3(fromX, fromY, fromZ);
+		var to = new Vector3(toX, toY, toZ);
+		if ((SkillPattern)pattern == SkillPattern.DaliaDash)
+		{
+			var dashTween = CreateTween();
+			dashTween.TweenProperty(owner, "global_position", to, 0.62)
+				.SetTrans(Tween.TransitionType.Quart)
+				.SetEase(Tween.EaseType.InOut);
+			dashTween.Finished += () => SpawnDaliaSpinVisual(owner, 0.36f);
+			return;
+		}
+
+		if ((SkillPattern)pattern != SkillPattern.DaliaRecall)
+			return;
+
+		Node3D visual;
+		if (_daliaSwords.TryGetValue(owner, out var sword) && GodotObject.IsInstanceValid(sword.Visual))
+		{
+			visual = sword.Visual;
+			_daliaSwords.Remove(owner);
+		}
+		else
+		{
+			visual = CreateDaliaSwordVisual("RemoteDaliaRecallSword");
+			AddChild(visual);
+			visual.GlobalPosition = from;
+		}
+
+		var recallTween = CreateTween();
+		recallTween.SetParallel(true);
+		recallTween.TweenProperty(visual, "global_position", to, 0.48)
+			.SetTrans(Tween.TransitionType.Quart)
+			.SetEase(Tween.EaseType.In);
+		recallTween.TweenProperty(visual, "rotation_degrees:z", visual.RotationDegrees.Z + 1080.0f, 0.48);
+		recallTween.Finished += visual.QueueFree;
+	}
+
+	[Rpc(MultiplayerApi.RpcMode.Authority)]
+	private void ClientPlayDaliaMelee(int ownerIndex)
+	{
+		if (_isHost || ownerIndex < 0 || ownerIndex >= _mages.Count)
+			return;
+
+		SpawnDaliaMeleeVisual(_mages[ownerIndex]);
+		if (ownerIndex == _localMageIndex)
+		{
+			_daliaMeleeUsesThisTurn = Mathf.Min(DaliaMeleeChargesPerTurn, _daliaMeleeUsesThisTurn + 1);
+			_waitingForProjectile = false;
+			_pendingProjectilesInShot = 0;
+		}
 	}
 
 	[Rpc(MultiplayerApi.RpcMode.Authority)]
@@ -5537,9 +7013,10 @@ public partial class Main : Node3D
 		_pendingProjectilesInShot = 0;
 		_remoteProjectilesInFlight = 0;
 		_yamariRecallUsedThisTurn = false;
+		_daliaMeleeUsesThisTurn = 0;
 		_deathPromptsShown.Clear();
 		_fallingMages.Clear();
-		_poisonPools.Clear();
+		ClearAllGreasePools();
 		_namelessMarks.Clear();
 		ClearAllBurns();
 		ClearAllChills();
@@ -5547,6 +7024,7 @@ public partial class Main : Node3D
 		ClearAllChainRoots();
 		ClearAllKaoriBinds();
 		ClearAllPersistentSpears();
+		ClearAllDaliaSwords();
 	}
 
 	[Rpc(MultiplayerApi.RpcMode.Authority)]
@@ -5556,12 +7034,13 @@ public partial class Main : Node3D
 			return;
 
 		var impact = new Vector3(x, y, z);
+		var impactKind = _activeProjectile?.Kind ?? ProjectileKind.FireSpark;
 		GameDebugLog.Info("RPC_CLIENT", $"ClientResolveProjectile impact={GameDebugLog.V(impact)} damage={damage} remoteBefore={_remoteProjectilesInFlight} waiting={_waitingForProjectile}");
 		StartImpactCameraHold(impact);
 		if (damage > 0)
-			SpawnHitEffects(impact, damage);
+			SpawnHitEffects(impact, damage, impactKind);
 		else if (damage == 0)
-			SpawnExplosionSplash(impact);
+			SpawnProjectileImpactVisual(impact, impactKind);
 
 		_activeProjectile = null;
 		_remoteProjectilesInFlight = Mathf.Max(0, _remoteProjectilesInFlight - 1);
@@ -5743,7 +7222,7 @@ public partial class Main : Node3D
 		if (!_isHost || !IsSenderAllowedForActiveMage(mageIndex))
 			return;
 
-		var position = ClampToArena(new Vector3(x, y, z));
+		var position = ClampToFallSafetyBounds(new Vector3(x, y, z));
 		position.Y = Mathf.Max(position.Y, SampleTerrainHeight(position));
 		position = ApplyChainRootMovement(_mages[mageIndex], position);
 		_mages[mageIndex].GlobalPosition = position;
@@ -5850,21 +7329,11 @@ public partial class Main : Node3D
 	{
 		_aimRig = new Node3D { Name = "AimIndicator" };
 		AddChild(_aimRig);
+		CreateAimTrajectorySegments(_aimRig, _aimTrajectorySegments, new Color(1.0f, 0.56f, 0.08f), 0.92f);
 
-		_aimNeedle = new MeshInstance3D
-		{
-			Mesh = new CylinderMesh { TopRadius = 0.055f, BottomRadius = 0.0f, Height = 1.0f },
-			MaterialOverride = new StandardMaterial3D
-			{
-				AlbedoColor = new Color(1f, 0.72f, 0.12f),
-				EmissionEnabled = true,
-				Emission = new Color(1f, 0.35f, 0.05f),
-				EmissionEnergyMultiplier = 0.8f
-			}
-		};
-		_aimNeedle.RotationDegrees = new Vector3(90, 0, 0);
-		_aimNeedle.Position = new Vector3(0, 0, -0.5f);
-		_aimRig.AddChild(_aimNeedle);
+		_lastAimGhostRig = new Node3D { Name = "LastLocalAimGhost" };
+		AddChild(_lastAimGhostRig);
+		CreateAimTrajectorySegments(_lastAimGhostRig, _lastAimGhostSegments, new Color(0.48f, 0.82f, 1.0f), 0.38f);
 
 		_verticalAngleLabel = new Label3D
 		{
@@ -5876,9 +7345,44 @@ public partial class Main : Node3D
 			Modulate = new Color(1f, 0.92f, 0.65f),
 			OutlineModulate = new Color(0.04f, 0.03f, 0.02f),
 			OutlineSize = 8,
-			Position = new Vector3(0.95f, 0.22f, -0.8f)
+			Position = Vector3.Zero
 		};
 		_aimRig.AddChild(_verticalAngleLabel);
+	}
+
+	private static void CreateAimTrajectorySegments(Node3D parent, List<MeshInstance3D> segments, Color color, float maximumOpacity)
+	{
+		const int segmentCount = 12;
+		for (var i = 0; i < segmentCount; i++)
+		{
+			var progress = i / (float)(segmentCount - 1);
+			var opacity = Mathf.Lerp(maximumOpacity, 0.015f, Mathf.Pow(progress, 1.45f));
+			var radius = Mathf.Lerp(0.016f, 0.004f, progress);
+			var materialColor = new Color(color.R, color.G, color.B, opacity);
+			var segment = new MeshInstance3D
+			{
+				Name = $"TrajectorySegment{i:00}",
+				Visible = false,
+				Mesh = new CylinderMesh
+				{
+					TopRadius = radius,
+					BottomRadius = radius,
+					Height = 0.1f,
+					RadialSegments = 8
+				},
+				MaterialOverride = new StandardMaterial3D
+				{
+					AlbedoColor = materialColor,
+					EmissionEnabled = true,
+					Emission = color,
+					EmissionEnergyMultiplier = Mathf.Lerp(1.1f, 0.25f, progress),
+					Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+					ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded
+				}
+			};
+			parent.AddChild(segment);
+			segments.Add(segment);
+		}
 	}
 
 	private void BuildTeleportTargetMarker()
@@ -5910,18 +7414,98 @@ public partial class Main : Node3D
 	private void UpdateAimIndicator()
 	{
 		_aimRig.Visible = IsLocalTurn && _aimMode;
-		if (!_aimRig.Visible)
+		_lastAimGhostRig.Visible =
+			IsLocalTurn &&
+			_aimMode &&
+			_lastAimGhostVisibleThisTurn &&
+			_lastLocalAimOffsets.Count >= 2;
+
+		if (_aimRig.Visible)
+		{
+			var points = BuildAimTrajectoryPoints();
+			UpdateAimTrajectorySegments(_aimTrajectorySegments, points);
+			_verticalAngleLabel.GlobalPosition = points.Count > 0
+				? points[0] + Vector3.Up * 0.32f + Vector3.Right * 0.34f
+				: LocalMage.GlobalPosition + Vector3.Up * 2.2f;
+		}
+
+		if (_lastAimGhostRig.Visible)
+		{
+			var origin = LocalMage.Muzzle.GlobalPosition + Vector3.Up * 0.28f;
+			var ghostPoints = new List<Vector3>(_lastLocalAimOffsets.Count);
+			foreach (var offset in _lastLocalAimOffsets)
+				ghostPoints.Add(origin + offset);
+			UpdateAimTrajectorySegments(_lastAimGhostSegments, ghostPoints);
+		}
+
+		_verticalAngleLabel.Text = $"{_pitch:0}";
+	}
+
+	private List<Vector3> BuildAimTrajectoryPoints()
+	{
+		const float totalGuideLength = 1.5f;
+		const int segmentCount = 12;
+		var direction = LaunchDirection(LocalMage);
+		var start = LocalMage.Muzzle.GlobalPosition + Vector3.Up * 0.28f;
+		var points = new List<Vector3>(segmentCount + 1);
+		for (var i = 0; i <= segmentCount; i++)
+			points.Add(start + direction * (totalGuideLength * i / segmentCount));
+		return points;
+	}
+
+	private static void UpdateAimTrajectorySegments(List<MeshInstance3D> segments, IReadOnlyList<Vector3> points)
+	{
+		var activeSegments = Mathf.Min(segments.Count, Mathf.Max(0, points.Count - 1));
+		for (var i = 0; i < segments.Count; i++)
+		{
+			var segment = segments[i];
+			segment.Visible = i < activeSegments;
+			if (!segment.Visible)
+				continue;
+
+			var from = points[i];
+			var to = points[i + 1];
+			var delta = to - from;
+			var length = delta.Length();
+			if (length < 0.002f)
+			{
+				segment.Visible = false;
+				continue;
+			}
+
+			segment.GlobalPosition = from + delta * 0.5f;
+			segment.GlobalBasis = Basis.Identity;
+			if (segment.Mesh is CylinderMesh cylinder)
+				cylinder.Height = length;
+			segment.LookAt(to, Vector3.Up);
+			segment.RotateObjectLocal(Vector3.Right, Mathf.DegToRad(90.0f));
+		}
+	}
+
+	private void CaptureLastLocalAimGhost()
+	{
+		var origin = LocalMage.Muzzle.GlobalPosition + Vector3.Up * 0.28f;
+		var points = BuildAimTrajectoryPoints();
+		_lastLocalAimOffsets.Clear();
+		foreach (var point in points)
+			_lastLocalAimOffsets.Add(point - origin);
+		_lastAimGhostPending = _lastLocalAimOffsets.Count >= 2;
+	}
+
+	private void BeginLocalAimGhostTurn()
+	{
+		if (!_lastAimGhostPending)
 			return;
 
-		var dir = LaunchDirection(_activeMage);
-		_aimRig.GlobalPosition = LocalMage.GlobalPosition + Vector3.Up * 2.02f + dir * 0.72f;
-		_aimRig.LookAt(_aimRig.GlobalPosition + dir, Vector3.Up);
-		var arrowLength = Mathf.Lerp(0.78f, 1.42f, _power01);
-		var arrowWidth = Mathf.Lerp(0.72f, 1.0f, _power01);
-		_aimNeedle.Scale = new Vector3(arrowWidth, arrowLength, arrowWidth);
-		_aimNeedle.Position = new Vector3(0, 0, -arrowLength * 0.5f);
-		_verticalAngleLabel.Text = $"{_pitch:0}";
-		_verticalAngleLabel.Position = new Vector3(1.05f, 0.24f, -0.82f - arrowLength * 0.18f);
+		_lastAimGhostPending = false;
+		_lastAimGhostVisibleThisTurn = _lastLocalAimOffsets.Count >= 2;
+	}
+
+	private void EndLocalAimGhostTurn()
+	{
+		_lastAimGhostVisibleThisTurn = false;
+		if (!_lastAimGhostPending)
+			_lastLocalAimOffsets.Clear();
 	}
 
 	private void UpdateUi()
@@ -5934,6 +7518,12 @@ public partial class Main : Node3D
 		_movementBar.MaxValue = MovementBudgetForMage(LocalMage);
 		_movementBar.Value = _movementSpentThisTurn;
 		UpdateSkillSlotStyles();
+		if (_scatterSplitHintLabel != null)
+		{
+			_scatterSplitHintLabel.Visible = IsLocalTurn &&
+				_waitingForProjectile &&
+				_activeProjectile?.Kind == ProjectileKind.ScatterArrow;
+		}
 	}
 
 	private void UpdateLastPowerMarker()
@@ -6051,7 +7641,10 @@ public partial class Main : Node3D
 		SetSkillSlotText(_sparkSlot, "1", definition.Skill(WeaponType.Spark).Label);
 		SetSkillSlotText(_meteorSlot, "2", definition.Skill(WeaponType.Meteor).Label);
 		SetSkillSlotText(_infernoSlot, "3", definition.Skill(WeaponType.Inferno).Label);
-		SetSkillSlotText(_utilitySlot, "4", definition.TryGetSkill(WeaponType.Utility, out var utility) ? utility.Label : "-");
+		var utilityLabel = definition.TryGetSkill(WeaponType.Utility, out var utility) ? utility.Label : "-";
+		if (LocalMage.Class == MageClass.Dalia)
+			utilityLabel = $"{utilityLabel} ({Mathf.Max(0, DaliaMeleeChargesPerTurn - _daliaMeleeUsesThisTurn)})";
+		SetSkillSlotText(_utilitySlot, "4", utilityLabel);
 	}
 
 	private bool CanSelectUtilitySkill()
@@ -6065,6 +7658,8 @@ public partial class Main : Node3D
 
 		if (LocalMage.Class == MageClass.Yamari)
 			return _networkEnabled && !_isHost ? !_yamariRecallUsedThisTurn : !_yamariRecallUsedThisTurn && HasRecallSpear(LocalMage);
+		if (LocalMage.Class == MageClass.Dalia)
+			return _daliaMeleeUsesThisTurn < DaliaMeleeChargesPerTurn;
 
 		return true;
 	}
@@ -6214,8 +7809,26 @@ public partial class Main : Node3D
 
 	private static Vector3 ClampToArena(Vector3 position)
 	{
-		position.X = Mathf.Clamp(position.X, -ArenaHalfSize + 0.8f, ArenaHalfSize - 0.8f);
-		position.Z = Mathf.Clamp(position.Z, -ArenaHalfSize + 0.8f, ArenaHalfSize - 0.8f);
+		var horizontal = new Vector2(position.X, position.Z);
+		var maximumRadius = ArenaFallEdge - 0.8f;
+		if (horizontal.LengthSquared() > maximumRadius * maximumRadius)
+		{
+			horizontal = horizontal.Normalized() * maximumRadius;
+			position.X = horizontal.X;
+			position.Z = horizontal.Y;
+		}
+		return position;
+	}
+
+	private static Vector3 ClampToFallSafetyBounds(Vector3 position)
+	{
+		var horizontal = new Vector2(position.X, position.Z);
+		if (horizontal.LengthSquared() > ArenaFallSafetyLimit * ArenaFallSafetyLimit)
+		{
+			horizontal = horizontal.Normalized() * ArenaFallSafetyLimit;
+			position.X = horizontal.X;
+			position.Z = horizontal.Y;
+		}
 		return position;
 	}
 }

@@ -140,7 +140,7 @@ public static class MageDefinitions
 				new Dictionary<WeaponType, SkillDefinition>
 				{
 					[WeaponType.Spark] = new("Arrow", 2, 11, ProjectileKind.Arrow),
-					[WeaponType.Meteor] = new("Poison", 1, 7, ProjectileKind.PoisonArrow, SkillPattern.PoisonPool),
+					[WeaponType.Meteor] = new("Grease", 1, 7, ProjectileKind.PoisonArrow, SkillPattern.PoisonPool),
 					[WeaponType.Inferno] = new("Scatter", 1, 7, ProjectileKind.ScatterArrow, SkillPattern.ScatterShot)
 				},
 				new Dictionary<string, SpriteSheetDefinition>
@@ -224,6 +224,49 @@ public static class MageDefinitions
 					["walking_back"] = new("res://assets/sprites/player/yamari/walking_back.png", 124, 139, 17, 5),
 					["back_static"] = new("res://assets/sprites/player/yamari/back_idle.png", 124, 139, 1, 5, 3),
 					["side_static"] = new("res://assets/sprites/player/yamari/front_idle.png", 128, 127, 1, 5)
+				}),
+			[MageClass.Dalia] = new(
+				MageClass.Dalia,
+				"Dalia",
+				"Espadachim",
+				"res://assets/sprites/player/Dalia/concept.png",
+				new Dictionary<WeaponType, SkillDefinition>
+				{
+					[WeaponType.Spark] = new("Lançar", 1, 12, ProjectileKind.DaliaSword),
+					[WeaponType.Meteor] = new("Investida", 1, 18, ProjectileKind.DaliaSword, SkillPattern.DaliaDash),
+					[WeaponType.Inferno] = new("Retorno", 1, 16, ProjectileKind.DaliaSword, SkillPattern.DaliaRecall),
+					[WeaponType.Utility] = new("Círculo", 1, 10, ProjectileKind.DaliaSword, SkillPattern.DaliaMelee)
+				},
+				new Dictionary<string, SpriteSheetDefinition>
+				{
+					["idle_front"] = new("res://assets/sprites/player/Dalia/front_idle.png", 130, 126, 13, 4),
+					["idle_back"] = new("res://assets/sprites/player/Dalia/back_idle.png", 128, 127, 13, 4),
+					["idle_side"] = new("res://assets/sprites/player/Dalia/side_idle.png", 126, 133, 1, 1),
+					["walking_front"] = new("res://assets/sprites/player/Dalia/front_idle.png", 130, 126, 13, 4),
+					["walking_back"] = new("res://assets/sprites/player/Dalia/walking_back.png", 128, 127, 17, 5),
+					["back_static"] = new("res://assets/sprites/player/Dalia/back_idle.png", 128, 127, 1, 4),
+					["side_static"] = new("res://assets/sprites/player/Dalia/side_idle.png", 126, 133, 1, 1)
+				}),
+			[MageClass.Maya] = new(
+				MageClass.Maya,
+				"Maya",
+				"Mestra dos Chakrams",
+				"res://assets/sprites/player/Maya/concept.png",
+				new Dictionary<WeaponType, SkillDefinition>
+				{
+					[WeaponType.Spark] = new("Convergência", 1, 9, ProjectileKind.MayaChakram, SkillPattern.MayaTwinCurve),
+					[WeaponType.Meteor] = new("Rastejante", 1, 16, ProjectileKind.MayaChakram, SkillPattern.MayaGroundRoller),
+					[WeaponType.Inferno] = new("Órbita Dupla", 1, 8, ProjectileKind.MayaChakram, SkillPattern.MayaOrbit)
+				},
+				new Dictionary<string, SpriteSheetDefinition>
+				{
+					["idle_front"] = new("res://assets/sprites/player/Maya/front_idle.png", 122, 131, 17, 5),
+					["idle_back"] = new("res://assets/sprites/player/Maya/back_idle.png", 119, 129, 17, 5),
+					["idle_side"] = new("res://assets/sprites/player/Maya/sides.png", 119, 129, 1, 1),
+					["walking_front"] = new("res://assets/sprites/player/Maya/walking_front.png", 122, 131, 17, 5),
+					["walking_back"] = new("res://assets/sprites/player/Maya/walking_back.png", 119, 129, 15, 5, 2),
+					["back_static"] = new("res://assets/sprites/player/Maya/back_idle.png", 119, 129, 1, 5),
+					["side_static"] = new("res://assets/sprites/player/Maya/sides.png", 119, 129, 1, 1)
 				})
 		};
 
@@ -232,5 +275,17 @@ public static class MageDefinitions
 		return Definitions.TryGetValue(mageClass, out var definition) ? definition : Definitions[MageClass.Nydus];
 	}
 
-	public static IEnumerable<MageDefinition> All => Definitions.Values;
+	public static IEnumerable<MageDefinition> All
+	{
+		get
+		{
+			yield return Definitions[MageClass.Maya];
+			yield return Definitions[MageClass.Dalia];
+			foreach (var definition in Definitions.Values)
+			{
+				if (definition.Class is not MageClass.Dalia and not MageClass.Maya)
+					yield return definition;
+			}
+		}
+	}
 }
