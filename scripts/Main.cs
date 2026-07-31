@@ -7,11 +7,13 @@ namespace Spellcasters;
 public partial class Main : Node3D
 {
 	private const float ArenaHalfSize = 30.0f;
-	private const float ArenaFallEdge = 29.0f;
-	private const float ArenaFallSafetyLimit = 34.0f;
+	private const float ArenaGroundRadiusX = 46.0f;
+	private const float ArenaGroundRadiusZ = 32.0f;
+	private const float ArenaFallSafetyMargin = 5.0f;
+	private const float DestroyedTerrainVoidY = -18.0f;
 	private const float FloatingIslandDepth = 3.2f;
 	private const string SpaceArenaScenePath = "res://arena_space_lowpoly.glb";
-	private const string SpaceSkyPanoramaPath = "res://assets/backgrounds/space_sky_panorama_v1.png";
+	private const string SpaceSkyPanoramaPath = "res://assets/backgrounds/universe_seamless.jpg";
 	private const float MinPower = 0.8f;
 	private const float MaxPower = 46.0f;
 	private const float PowerCurveExponent = 1.35f;
@@ -22,10 +24,15 @@ public partial class Main : Node3D
 	private const float JumpVelocity = 7.2f;
 	private const float PlayerGravity = 18.0f;
 	private const float MaxStepUp = 0.42f;
+	private const float GroundFollowDownSpeed = 10.0f;
+	private const float TerrainProbeHeight = 2.6f;
+	private const float MageCollisionRadius = 0.58f;
 	private const float TeleportRange = 14.0f;
 	private const float TeleportMarkerNudgeSpeed = 10.0f;
 	private const float MouseLookSensitivity = 0.12f;
 	private const float MouseAimSensitivity = 0.09f;
+	private const float FreeCameraSpeed = 15.0f;
+	private const float FreeCameraBoostMultiplier = 3.0f;
 	private const float StickLookSpeed = 110.0f;
 	private const float StickAimSpeed = 85.0f;
 	private const float NorthCameraYaw = 180.0f;
@@ -49,6 +56,7 @@ public partial class Main : Node3D
 	private const int DaliaMeleeChargesPerTurn = 2;
 	private const float ChillMovePenaltyPerStack = 0.10f;
 	private const float GreaseMoveSpeedMultiplier = 0.55f;
+	private const float TerrainShakeDuration = 0.28f;
 	private const float StickDeadzone = 0.18f;
 	private const float WindGaugeMaxStrength = 3.8f;
 	private const int NetworkPort = 7777;
@@ -81,6 +89,7 @@ public partial class Main : Node3D
 	private MageController _activeMage = null!;
 	private MageController _targetMage = null!;
 	private Camera3D _camera = null!;
+	private DestructibleArena _destructibleArena = null!;
 	private Projectile? _activeProjectile;
 	private ChakramProjectile? _activeMayaRoller;
 	private Node3D? _cinematicCameraTarget;
@@ -89,10 +98,15 @@ public partial class Main : Node3D
 	private Vector3 _impactCameraBackDirection = Vector3.Back;
 	private float _impactCameraTimeRemaining;
 	private float _cameraReturnBlendRemaining;
+	private float _terrainShakeRemaining;
+	private float _terrainShakeStrength;
 
 	private Label _networkStatusLabel = null!;
 	private Label _teamRosterLabel = null!;
 	private Label _characterTeamRosterLabel = null!;
+	private Label _localBotCountLabel = null!;
+	private Button _addLocalBotButton = null!;
+	private Button _removeLocalBotButton = null!;
 	private LineEdit _joinIpInput = null!;
 	private LineEdit _playerNameInput = null!;
 	private Control _characterSelectMenu = null!;
@@ -103,6 +117,9 @@ public partial class Main : Node3D
 	private Control _gameHud = null!;
 	private Control _matchOverlay = null!;
 	private Label _matchOverlayLabel = null!;
+	private Control _developerConsole = null!;
+	private RichTextLabel _developerConsoleOutput = null!;
+	private LineEdit _developerConsoleInput = null!;
 	private HBoxContainer _skillBar = null!;
 	private PanelContainer _teleportSlot = null!;
 	private PanelContainer _sparkSlot = null!;
@@ -116,6 +133,7 @@ public partial class Main : Node3D
 	private OptionButton _teamOption = null!;
 	private OptionButton _characterTeamOption = null!;
 	private CheckBox _fullscreenCheck = null!;
+	private CheckBox _screenShakeCheck = null!;
 	private HSlider _musicVolumeSlider = null!;
 	private HSlider _sfxVolumeSlider = null!;
 	private AudioStreamPlayer _musicPlayer = null!;
@@ -169,6 +187,9 @@ public partial class Main : Node3D
 	private bool _gameStarted;
 	private bool _restartScheduled;
 	private bool _characterSelectForInMatch;
+	private bool _freeWalk;
+	private bool _freeCamera;
+	private bool _screenShakeEnabled = true;
 	private bool _yamariRecallUsedThisTurn;
 	private bool _lastAimGhostPending;
 	private bool _lastAimGhostVisibleThisTurn;
@@ -178,10 +199,13 @@ public partial class Main : Node3D
 	private PendingStartAction _pendingStartAction = PendingStartAction.None;
 	private int _selectedTeam;
 	private Vector2 _mouseDelta;
+	private float _freeCameraYaw;
+	private float _freeCameraPitch;
 	private Vector3 _windAcceleration;
 	private Vector3 _teleportTargetPosition;
 	private MageController.ViewOverride _localViewOverride = MageController.ViewOverride.Auto;
 	private readonly List<MageController> _mages = new();
+	private readonly List<MageController> _availableMages = new();
 	private readonly List<HillDef> _hills = new();
 	private readonly List<PlatformDef> _platforms = new();
 	private readonly List<PitHoleDef> _pitHoles = new();
@@ -209,6 +233,8 @@ public partial class Main : Node3D
 	private int _shotSequenceId;
 	private int _mainMenuBackgroundFrame;
 	private float _mainMenuBackgroundElapsed;
+	private int _localBotCount = 1;
+	private Input.MouseModeEnum _mouseModeBeforeConsole = Input.MouseModeEnum.Visible;
 
 	private readonly struct HillDef
 	{
@@ -348,6 +374,7 @@ public partial class Main : Node3D
 
 	private MageController LocalMage => _localMageIndex >= 0 && _localMageIndex < _mages.Count ? _mages[_localMageIndex] : _player;
 	private bool IsLocalTurn => _activeMage == LocalMage;
+	public bool FreeCameraEnabled => _freeCamera;
 
 	public override void _Ready()
 	{
@@ -369,8 +396,30 @@ public partial class Main : Node3D
 		StartTurn(_player);
 	}
 
+	public override void _Input(InputEvent @event)
+	{
+		if (@event is not InputEventKey { Pressed: true, Echo: false } key)
+			return;
+
+		if (IsDeveloperConsoleToggleKey(key))
+		{
+			ToggleDeveloperConsole();
+			GetViewport().SetInputAsHandled();
+			return;
+		}
+
+		if (_developerConsole?.Visible == true && key.Keycode == Key.Escape)
+		{
+			SetDeveloperConsoleVisible(false);
+			GetViewport().SetInputAsHandled();
+		}
+	}
+
 	public override void _UnhandledInput(InputEvent @event)
 	{
+		if (_developerConsole?.Visible == true)
+			return;
+
 		if (!_gameStarted)
 			return;
 
@@ -419,7 +468,7 @@ public partial class Main : Node3D
 			return;
 		}
 
-		if (_settingsMenu.Visible || _characterSelectMenu.Visible)
+		if (_settingsMenu.Visible || _characterSelectMenu.Visible || _developerConsole.Visible)
 		{
 			UpdateUi();
 			UpdateMageSpriteViews();
@@ -430,17 +479,24 @@ public partial class Main : Node3D
 		if (PadButtonJustPressed((int)JoyButton.RightStick, ref _lastPadR3))
 			RegisterNorthResetTap(ref _lastR3ClickMs);
 
-		if (!IsLocalTurn && !_matchOver && _activeProjectile == null && _cinematicCameraTarget == null)
-			ProcessSpectatorCameraLook(step);
-
-		UpdateCamera(step);
+		if (_freeCamera)
+		{
+			ProcessFreeCamera(step);
+		}
+		else
+		{
+			if (!IsLocalTurn && !_matchOver && _activeProjectile == null && _cinematicCameraTarget == null)
+				ProcessSpectatorCameraLook(step);
+			UpdateCamera(step);
+		}
+		ApplyTerrainScreenShake(step);
 		UpdateProjectileWaitWatchdog(step);
 		ProcessScatterSplitInput();
 		CheckScatterGreaseCollisions();
 		ProcessGhostSpearToggleInput();
 		ProcessMayaChakramInput();
 
-		if (!_waitingForProjectile && !_matchOver)
+		if (!_freeCamera && !_waitingForProjectile && !_matchOver)
 		{
 			if (IsLocalTurn)
 				ProcessPlayerTurn(step);
@@ -448,6 +504,7 @@ public partial class Main : Node3D
 				ProcessNpcTurn(step);
 		}
 
+		UpdateMageTerrainSupport(step);
 		CheckPitFalls();
 		UpdateKaoriBindVisuals();
 		UpdateUi();
@@ -523,6 +580,49 @@ public partial class Main : Node3D
 		_cameraPitch = Mathf.Clamp(_cameraPitch - look.Y * StickLookSpeed * delta, -55.0f, 10.0f);
 	}
 
+	private void ProcessFreeCamera(float delta)
+	{
+		if (_camera == null)
+			return;
+
+		_freeCameraYaw -= _mouseDelta.X * MouseLookSensitivity;
+		_freeCameraPitch = Mathf.Clamp(_freeCameraPitch - _mouseDelta.Y * MouseLookSensitivity, -89.0f, 89.0f);
+		var yaw = Mathf.DegToRad(_freeCameraYaw);
+		var pitch = Mathf.DegToRad(_freeCameraPitch);
+		var forward = new Vector3(
+			-Mathf.Sin(yaw) * Mathf.Cos(pitch),
+			Mathf.Sin(pitch),
+			-Mathf.Cos(yaw) * Mathf.Cos(pitch)).Normalized();
+		var right = forward.Cross(Vector3.Up).Normalized();
+		var moveInput = InputVector("move_left", "move_right", "move_forward", "move_back");
+		var movement = right * moveInput.X + forward * -moveInput.Y;
+		if (Input.IsKeyPressed(Key.E) || Input.IsKeyPressed(Key.Space))
+			movement += Vector3.Up;
+		if (Input.IsKeyPressed(Key.Q) || Input.IsKeyPressed(Key.Ctrl))
+			movement += Vector3.Down;
+		if (movement.LengthSquared() > 1.0f)
+			movement = movement.Normalized();
+
+		var speed = FreeCameraSpeed * (Input.IsKeyPressed(Key.Shift) ? FreeCameraBoostMultiplier : 1.0f);
+		_camera.GlobalPosition += movement * speed * delta;
+		_camera.LookAt(_camera.GlobalPosition + forward, Vector3.Up);
+	}
+
+	private void SetFreeCameraEnabled(bool enabled)
+	{
+		if (_freeCamera == enabled)
+			return;
+		_freeCamera = enabled;
+		if (enabled && _camera != null)
+		{
+			var direction = -_camera.GlobalBasis.Z.Normalized();
+			_freeCameraYaw = Mathf.RadToDeg(Mathf.Atan2(-direction.X, -direction.Z));
+			_freeCameraPitch = Mathf.RadToDeg(Mathf.Asin(Mathf.Clamp(direction.Y, -1.0f, 1.0f)));
+		}
+		if (_developerConsole?.Visible != true)
+			Input.MouseMode = Input.MouseModeEnum.Captured;
+	}
+
 	private void ProcessMovement(float delta)
 	{
 		var localMage = LocalMage;
@@ -558,24 +658,32 @@ public partial class Main : Node3D
 			localMage.SetFacingFromWorldDirection(direction);
 
 			var movementBudget = MovementBudgetForMage(localMage);
-			var movementRemaining = Mathf.Max(0.0f, movementBudget - _movementSpentThisTurn);
+			var movementRemaining = _freeWalk
+				? float.PositiveInfinity
+				: Mathf.Max(0.0f, movementBudget - _movementSpentThisTurn);
 			if (movementRemaining > 0.0f)
 			{
-				var distance = Mathf.Min(_currentMoveSpeed * ChillMovementModifier(localMage) * GreaseMovementModifier(localMage) * delta, movementRemaining);
+				var requestedDistance = _currentMoveSpeed * ChillMovementModifier(localMage) * GreaseMovementModifier(localMage) * delta;
+				var distance = _freeWalk ? requestedDistance : Mathf.Min(requestedDistance, movementRemaining);
 				var desiredPosition = ClampToFallSafetyBounds(localMage.GlobalPosition + direction * distance);
 				var desiredGround = SampleTerrainHeight(desiredPosition);
 
-				if (!_localGrounded || desiredGround <= localMage.GlobalPosition.Y + MaxStepUp)
+				if (desiredGround <= localMage.GlobalPosition.Y + MaxStepUp)
 				{
 					desiredPosition.Y = localMage.GlobalPosition.Y;
 					desiredPosition = ApplyChainRootMovement(localMage, desiredPosition);
-					localMage.GlobalPosition = desiredPosition;
-					_movementSpentThisTurn += previousPosition.DistanceTo(new Vector3(localMage.GlobalPosition.X, previousPosition.Y, localMage.GlobalPosition.Z));
+					if (CanMageOccupyHorizontalPosition(localMage, desiredPosition))
+					{
+						localMage.GlobalPosition = desiredPosition;
+						if (!_freeWalk)
+							_movementSpentThisTurn += previousPosition.DistanceTo(new Vector3(localMage.GlobalPosition.X, previousPosition.Y, localMage.GlobalPosition.Z));
+					}
 				}
 			}
 		}
 
 		ApplyLocalVerticalMotion(localMage, delta);
+		ResolveMageTerrainPenetration(localMage);
 		_localMageMovedThisFrame = previousPosition.DistanceSquaredTo(localMage.GlobalPosition) > 0.0001f;
 		var facingChanged = !Mathf.IsEqualApprox(previousFacingYaw, localMage.FacingYaw);
 
@@ -598,7 +706,9 @@ public partial class Main : Node3D
 
 		if (_localGrounded)
 		{
-			position.Y = ground;
+			position.Y = ground < position.Y
+				? Mathf.MoveToward(position.Y, ground, GroundFollowDownSpeed * delta)
+				: ground;
 			mage.GlobalPosition = position;
 			_localVerticalVelocity = 0.0f;
 			return;
@@ -616,6 +726,143 @@ public partial class Main : Node3D
 		}
 
 		mage.GlobalPosition = position;
+	}
+
+	private void UpdateMageTerrainSupport(float delta)
+	{
+		var localMovementHandledThisFrame =
+			!_waitingForProjectile &&
+			!_matchOver &&
+			IsLocalTurn &&
+			!_aimMode &&
+			!_teleportTargeting;
+
+		if (!localMovementHandledThisFrame && LocalMage.IsAlive && !_fallingMages.Contains(LocalMage))
+		{
+			var before = LocalMage.GlobalPosition;
+			ApplyLocalVerticalMotion(LocalMage, delta);
+			ResolveMageTerrainPenetration(LocalMage);
+			if (before.DistanceSquaredTo(LocalMage.GlobalPosition) > 0.000001f && _networkEnabled)
+			{
+				if (_isHost)
+					BroadcastNetworkState();
+				else
+					RpcId(1, nameof(ServerRequestMove), _localMageIndex, LocalMage.GlobalPosition.X, LocalMage.GlobalPosition.Y, LocalMage.GlobalPosition.Z, _movementSpentThisTurn, LocalMage.FacingYaw);
+			}
+		}
+
+		if (_waitingForProjectile || (_networkEnabled && !_isHost))
+			return;
+
+		var movedRemoteMage = false;
+		foreach (var mage in _mages)
+		{
+			if (mage == LocalMage || !mage.IsAlive || _fallingMages.Contains(mage))
+				continue;
+
+			var position = mage.GlobalPosition;
+			var ground = SampleTerrainHeight(position);
+			var newY = ground < position.Y
+				? Mathf.MoveToward(position.Y, ground, GroundFollowDownSpeed * delta)
+				: ground;
+			var verticalPositionChanged = !Mathf.IsEqualApprox(newY, position.Y);
+			if (verticalPositionChanged)
+			{
+				position.Y = newY;
+				mage.GlobalPosition = position;
+			}
+			var penetrationResolved = ResolveMageTerrainPenetration(mage);
+			movedRemoteMage |= verticalPositionChanged || penetrationResolved;
+		}
+
+		if (movedRemoteMage && _networkEnabled && _isHost)
+			BroadcastNetworkState();
+	}
+
+	private bool CanMageOccupyHorizontalPosition(MageController mage, Vector3 requestedPosition)
+	{
+		var currentBlocking = CountMageBlockingOverlaps(mage, mage.GlobalPosition);
+		var requestedBlocking = CountMageBlockingOverlaps(mage, requestedPosition);
+		if (requestedBlocking != 0 && requestedBlocking >= currentBlocking)
+			return false;
+
+		var currentWalkable = SampleHighestWalkableFootprint(mage.GlobalPosition, MageCollisionRadius * 0.9f);
+		var requestedWalkable = SampleHighestWalkableFootprint(requestedPosition, MageCollisionRadius * 0.9f);
+		var currentSupport = currentWalkable.HasValue
+			? Mathf.Max(mage.GlobalPosition.Y, currentWalkable.Value)
+			: mage.GlobalPosition.Y;
+		return !requestedWalkable.HasValue || requestedWalkable.Value <= currentSupport + MaxStepUp;
+	}
+
+	private float? SampleHighestWalkableFootprint(Vector3 position, float radius)
+	{
+		float? highest = null;
+		var offsets = new[]
+		{
+			Vector2.Zero,
+			new Vector2(radius, 0.0f),
+			new Vector2(-radius, 0.0f),
+			new Vector2(0.0f, radius),
+			new Vector2(0.0f, -radius)
+		};
+		foreach (var offset in offsets)
+		{
+			var probe = new Vector3(position.X + offset.X, position.Y, position.Z + offset.Y);
+			if (TrySampleDestructibleGroundHeight(probe, out var groundHeight))
+				highest = highest.HasValue ? Mathf.Max(highest.Value, groundHeight) : groundHeight;
+			if (TrySampleImportedArenaHeight(probe, out var sampledHeight, true, true))
+				highest = highest.HasValue ? Mathf.Max(highest.Value, sampledHeight) : sampledHeight;
+		}
+		return highest;
+	}
+
+	private int CountMageBlockingOverlaps(MageController mage, Vector3 feetPosition)
+	{
+		var query = new PhysicsShapeQueryParameters3D
+		{
+			Shape = new CapsuleShape3D { Radius = MageCollisionRadius, Height = 2.08f },
+			Transform = new Transform3D(Basis.Identity, feetPosition + Vector3.Up * 1.04f),
+			CollisionMask = 1,
+			CollideWithAreas = false,
+			CollideWithBodies = true,
+			Exclude = new Godot.Collections.Array<Rid> { mage.GetRid() }
+		};
+		var overlaps = GetWorld3D().DirectSpaceState.IntersectShape(query, 24);
+		var blocking = 0;
+		foreach (var overlap in overlaps)
+		{
+			var collider = overlap.TryGetValue("collider", out var colliderVariant)
+				? colliderVariant.AsGodotObject() as Node
+				: null;
+			if (!IsWalkableHeightCollider(collider))
+				blocking++;
+		}
+		return blocking;
+	}
+
+	private bool ResolveMageTerrainPenetration(MageController mage)
+	{
+		if (CountMageBlockingOverlaps(mage, mage.GlobalPosition) == 0)
+			return false;
+
+		var origin = mage.GlobalPosition;
+		for (var radius = 0.45f; radius <= 4.0f; radius += 0.35f)
+		{
+			for (var directionIndex = 0; directionIndex < 16; directionIndex++)
+			{
+				var angle = Mathf.Tau * directionIndex / 16.0f;
+				var candidate = ClampToFallSafetyBounds(origin + new Vector3(Mathf.Cos(angle), 0.0f, Mathf.Sin(angle)) * radius);
+				candidate.Y = SampleTerrainHeight(candidate);
+				if (CountMageBlockingOverlaps(mage, candidate) != 0)
+					continue;
+
+				mage.GlobalPosition = candidate;
+				GameDebugLog.Info("COLLISION", $"Resolved mage terrain penetration mage={mage.DisplayName} from={GameDebugLog.V(origin)} to={GameDebugLog.V(candidate)}");
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	private Vector3 ApplyChainRootMovement(MageController mage, Vector3 requestedPosition)
@@ -1713,6 +1960,9 @@ public partial class Main : Node3D
 		if (hitMage == null && TryResolveProjectilePitFall(projectile))
 			return;
 
+		if (hitMage == null)
+			ApplyTerrainImpact(projectile.GlobalPosition, projectile.LinearVelocity, projectile.Weapon, projectile.Kind, projectile.Damage, true);
+
 		if (projectile.Kind == ProjectileKind.IceMarker)
 		{
 			SpawnIceMarkerStorm(projectile.GlobalPosition);
@@ -1848,6 +2098,48 @@ public partial class Main : Node3D
 		}
 
 		FinishProjectileShot();
+	}
+
+	private void ApplyTerrainImpact(
+		Vector3 impact,
+		Vector3 incomingVelocity,
+		WeaponType weapon,
+		ProjectileKind kind,
+		int damage,
+		bool broadcast)
+	{
+		if (_networkEnabled && !_isHost && broadcast)
+			return;
+
+		if (_destructibleArena == null || !IsInstanceValid(_destructibleArena))
+			_destructibleArena = GetNodeOrNull<DestructibleArena>("DestructibleArena")!;
+		if (_destructibleArena == null)
+			return;
+
+		var changed = _destructibleArena.ApplyImpact(impact, incomingVelocity, weapon, kind, damage);
+		if (changed <= 0)
+			return;
+
+		if (_destructibleArena.LastImpactDamagedStructure)
+		{
+			var outcome = _destructibleArena.LastImpactDestroyedStructure ? "destroyed" : "damaged";
+			GameDebugLog.Info(
+				"STRUCTURE",
+				$"Structure {outcome} name={_destructibleArena.LastImpactedStructureName} damage={_destructibleArena.LastStructureDamageProgress:P0} weapon={weapon} kind={kind} impact={GameDebugLog.V(impact)}");
+		}
+		else
+		{
+			GameDebugLog.Info("TERRAIN", $"Deformed surfaces={changed} weapon={weapon} kind={kind} impact={GameDebugLog.V(impact)}");
+		}
+		if (_destructibleArena.LastImpactDeformedGround)
+			TriggerTerrainScreenShake(weapon, kind);
+		if (broadcast && _networkEnabled && _isHost)
+		{
+			Rpc(nameof(ClientApplyTerrainImpact),
+				impact.X, impact.Y, impact.Z,
+				incomingVelocity.X, incomingVelocity.Y, incomingVelocity.Z,
+				(int)weapon, (int)kind, damage);
+		}
 	}
 
 	private int ApplyProjectileSplashDamage(Projectile projectile, MageController? directHit)
@@ -2643,7 +2935,7 @@ public partial class Main : Node3D
 				return;
 
 			mage.GlobalPosition = targetPosition;
-			if (IsInPitHole(targetPosition) || IsOutsideArena(targetPosition))
+			if (IsInPitHole(targetPosition) || IsDestroyedTerrainHole(targetPosition) || IsOutsideArena(targetPosition))
 				KillMageByPit(mage);
 
 			if (_networkEnabled && _isHost)
@@ -2661,14 +2953,14 @@ public partial class Main : Node3D
 			if (!mage.IsAlive)
 				continue;
 
-			if (IsInPitHole(mage.GlobalPosition) || IsOutsideArena(mage.GlobalPosition))
+			if (IsInPitHole(mage.GlobalPosition) || IsDestroyedTerrainHole(mage.GlobalPosition) || IsOutsideArena(mage.GlobalPosition))
 				KillMageByPit(mage);
 		}
 	}
 
 	private static bool IsOutsideArena(Vector3 position)
 	{
-		return new Vector2(position.X, position.Z).Length() >= ArenaFallEdge;
+		return IsOutsideEllipse(position, ArenaGroundRadiusX, ArenaGroundRadiusZ);
 	}
 
 	private bool IsInPitHole(Vector3 position)
@@ -2680,6 +2972,17 @@ public partial class Main : Node3D
 		}
 
 		return false;
+	}
+
+	private bool IsDestroyedTerrainHole(Vector3 position)
+	{
+		if (!IsInsideDestructibleGroundBounds(position) || TrySampleDestructibleGroundHeight(position, out _))
+			return false;
+
+		if (TrySampleImportedArenaHeight(position, out var structureHeight, true, true) &&
+			position.Y >= structureHeight - MaxStepUp - 0.15f)
+			return false;
+		return true;
 	}
 
 	private bool TryGetPitHole(Vector3 position, out PitHoleDef pitHole)
@@ -3618,7 +3921,12 @@ public partial class Main : Node3D
 
 	private static Vector3 ProjectileSpawnPosition(MageController mage, Vector3 launchDirection)
 	{
-		return mage.Muzzle.GlobalPosition + Vector3.Up * 0.28f + launchDirection.Normalized() * 0.9f;
+		return AimGuideBasePosition(mage) + launchDirection.Normalized() * 1.05f;
+	}
+
+	private static Vector3 AimGuideBasePosition(MageController mage)
+	{
+		return mage.Muzzle.GlobalPosition + Vector3.Up * 0.4f;
 	}
 
 	private static float CalculateShotPower(float power01)
@@ -3938,11 +4246,11 @@ public partial class Main : Node3D
 	{
 		var text = new FloatingDamageText
 		{
-			Name = "FloatingDamageText",
-			GlobalPosition = position
+			Name = "FloatingDamageText"
 		};
-		text.Initialize(damage);
 		AddChild(text);
+		text.GlobalPosition = position;
+		text.Initialize(damage);
 	}
 
 	private void SpawnTeleportFlash(Vector3 position)
@@ -4419,6 +4727,40 @@ public partial class Main : Node3D
 		}
 	}
 
+	private void TriggerTerrainScreenShake(WeaponType weapon, ProjectileKind kind)
+	{
+		if (!_screenShakeEnabled)
+			return;
+
+		var strength = weapon switch
+		{
+			WeaponType.Spark => 0.075f,
+			WeaponType.Meteor => 0.13f,
+			WeaponType.Inferno => 0.17f,
+			_ => 0.075f
+		};
+		if (kind == ProjectileKind.ScatterFragment)
+			strength *= 0.45f;
+
+		_terrainShakeRemaining = TerrainShakeDuration;
+		_terrainShakeStrength = Mathf.Max(_terrainShakeStrength, strength);
+	}
+
+	private void ApplyTerrainScreenShake(float delta)
+	{
+		if (_camera == null || !_screenShakeEnabled || _terrainShakeRemaining <= 0.0f)
+			return;
+
+		_terrainShakeRemaining = Mathf.Max(0.0f, _terrainShakeRemaining - delta);
+		var intensity = _terrainShakeStrength * (_terrainShakeRemaining / TerrainShakeDuration);
+		_camera.GlobalPosition += new Vector3(
+			_rng.RandfRange(-intensity, intensity),
+			_rng.RandfRange(-intensity * 0.65f, intensity * 0.65f),
+			_rng.RandfRange(-intensity, intensity));
+		if (_terrainShakeRemaining <= 0.0f)
+			_terrainShakeStrength = 0.0f;
+	}
+
 	private void UpdateProjectileCamera(float delta, Vector3 projectilePosition, Vector3 velocity)
 	{
 		var horizontalVelocity = new Vector3(velocity.X, 0.0f, velocity.Z);
@@ -4556,7 +4898,10 @@ public partial class Main : Node3D
 				floorMesh.Visible = false;
 			}
 			if (existingFloor.GetNodeOrNull<CollisionShape3D>("CollisionShape3D") is { } floorCollision)
+			{
 				floorCollision.Shape = new CylinderShape3D { Radius = ArenaHalfSize, Height = FloatingIslandDepth };
+				floorCollision.Disabled = true;
+			}
 			DisableBoundaryWall("NorthWall");
 			DisableBoundaryWall("SouthWall");
 			DisableBoundaryWall("EastWall");
@@ -4577,7 +4922,8 @@ public partial class Main : Node3D
 		floor.AddChild(new CollisionShape3D
 		{
 			Name = "CollisionShape3D",
-			Shape = new CylinderShape3D { Radius = ArenaHalfSize, Height = FloatingIslandDepth }
+			Shape = new CylinderShape3D { Radius = ArenaHalfSize, Height = FloatingIslandDepth },
+			Disabled = true
 		});
 		AddChild(floor);
 
@@ -4605,9 +4951,34 @@ public partial class Main : Node3D
 			arena.Position = new Vector3(0.0f, -0.18f, 0.0f);
 			DisableImportedPresentationNodes(arena);
 			AddChild(arena);
-			var collisionCount = BuildImportedMeshCollisions(arena);
+			_destructibleArena = new DestructibleArena { Name = "DestructibleArena" };
+			AddChild(_destructibleArena);
+			HideImportedIslandTop(arena);
+			_destructibleArena.CreateEllipticalGround(46.0f, 32.0f, 24, 72);
+			var collisionCount = 1 + BuildImportedMeshCollisions(arena, _destructibleArena);
 			GameDebugLog.Info("ARENA", $"Loaded {SpaceArenaScenePath} with scale={arena.Scale} meshCollisions={collisionCount}");
 		}
+	}
+
+	private static void HideImportedIslandTop(Node node)
+	{
+		if (node is MeshInstance3D mesh &&
+			mesh.Name.ToString().StartsWith("Arena_Rock_Main", StringComparison.OrdinalIgnoreCase) &&
+			mesh.Mesh?.GetSurfaceCount() > 0)
+		{
+			var invisibleMaterial = new StandardMaterial3D
+			{
+				AlbedoColor = new Color(0.0f, 0.0f, 0.0f, 0.0f),
+				Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+				ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded
+			};
+			for (var surface = 0; surface < mesh.Mesh.GetSurfaceCount(); surface++)
+				mesh.SetSurfaceOverrideMaterial(surface, invisibleMaterial);
+			mesh.CastShadow = GeometryInstance3D.ShadowCastingSetting.Off;
+		}
+
+		foreach (var child in node.GetChildren())
+			HideImportedIslandTop(child);
 	}
 
 	private static void DisableImportedPresentationNodes(Node node)
@@ -4621,11 +4992,12 @@ public partial class Main : Node3D
 			DisableImportedPresentationNodes(child);
 	}
 
-	private static int BuildImportedMeshCollisions(Node node)
+	private static int BuildImportedMeshCollisions(Node node, DestructibleArena destructibleArena)
 	{
 		var count = 0;
 		if (node is MeshInstance3D mesh && ShouldCollideWithImportedMesh(mesh.Name.ToString()))
 		{
+			var meshName = mesh.Name.ToString();
 			mesh.CreateTrimeshCollision();
 			foreach (var generatedChild in mesh.GetChildren())
 			{
@@ -4635,8 +5007,18 @@ public partial class Main : Node3D
 				body.CollisionLayer = 1;
 				body.CollisionMask = 4;
 				body.AddToGroup("arena");
-				if (!mesh.Name.ToString().StartsWith("Arena_Rock_Main", StringComparison.OrdinalIgnoreCase))
+				if (IsImportedWalkableSurface(meshName))
+					body.AddToGroup("platforms");
+				else if (!meshName.StartsWith("Arena_Rock_Main", StringComparison.OrdinalIgnoreCase))
 					body.AddToGroup("walls");
+				foreach (var shapeChild in body.GetChildren())
+				{
+					if (shapeChild is CollisionShape3D collision)
+					{
+						destructibleArena.RegisterSurface(mesh, collision);
+						break;
+					}
+				}
 				count++;
 			}
 		}
@@ -4647,15 +5029,21 @@ public partial class Main : Node3D
 		{
 			if (child is StaticBody3D && node is MeshInstance3D)
 				continue;
-			count += BuildImportedMeshCollisions(child);
+			count += BuildImportedMeshCollisions(child, destructibleArena);
 		}
 		return count;
 	}
 
+	private static bool IsImportedWalkableSurface(string name)
+	{
+		return name.StartsWith("Relief_", StringComparison.OrdinalIgnoreCase) ||
+			   name.StartsWith("Ruin_Central_Dais", StringComparison.OrdinalIgnoreCase) ||
+			   name.StartsWith("Ruin_Step_", StringComparison.OrdinalIgnoreCase);
+	}
+
 	private static bool ShouldCollideWithImportedMesh(string name)
 	{
-		return name.StartsWith("Arena_Rock_Main", StringComparison.OrdinalIgnoreCase) ||
-			   name.StartsWith("Relief_", StringComparison.OrdinalIgnoreCase) ||
+		return name.StartsWith("Relief_", StringComparison.OrdinalIgnoreCase) ||
 			   name.StartsWith("Edge_Rock_", StringComparison.OrdinalIgnoreCase) ||
 			   name.StartsWith("Ruin_", StringComparison.OrdinalIgnoreCase) ||
 			   name.StartsWith("Column_", StringComparison.OrdinalIgnoreCase) ||
@@ -5084,8 +5472,18 @@ public partial class Main : Node3D
 
 	private float SampleTerrainHeight(Vector3 position)
 	{
-		if (TrySampleImportedArenaHeight(position, out var importedHeight))
-			return importedHeight;
+		return SampleTerrainHeight(position, false);
+	}
+
+	private float SampleTerrainHeight(Vector3 position, bool sampleHighestSurface)
+	{
+		var hasDestructibleGround = TrySampleDestructibleGroundHeight(position, out var destructibleGroundHeight);
+		if (TrySampleImportedArenaHeight(position, out var importedHeight, sampleHighestSurface))
+			return hasDestructibleGround ? Mathf.Max(importedHeight, destructibleGroundHeight) : importedHeight;
+		if (hasDestructibleGround)
+			return destructibleGroundHeight;
+		if (IsInsideDestructibleGroundBounds(position))
+			return DestroyedTerrainVoidY;
 
 		var height = 0.0f;
 		var xz = new Vector2(position.X, position.Z);
@@ -5110,8 +5508,13 @@ public partial class Main : Node3D
 
 	private float SampleTeleportLandingHeight(Vector3 position)
 	{
-		if (TrySampleImportedArenaHeight(position, out var importedHeight))
-			return importedHeight;
+		var hasDestructibleGround = TrySampleDestructibleGroundHeight(position, out var destructibleGroundHeight);
+		if (TrySampleImportedArenaHeight(position, out var importedHeight, true))
+			return hasDestructibleGround ? Mathf.Max(importedHeight, destructibleGroundHeight) : importedHeight;
+		if (hasDestructibleGround)
+			return destructibleGroundHeight;
+		if (IsInsideDestructibleGroundBounds(position))
+			return DestroyedTerrainVoidY;
 
 		var height = 0.0f;
 		var xz = new Vector2(position.X, position.Z);
@@ -5134,23 +5537,77 @@ public partial class Main : Node3D
 		return height;
 	}
 
-	private bool TrySampleImportedArenaHeight(Vector3 position, out float height)
+	private bool TrySampleDestructibleGroundHeight(Vector3 position, out float height)
+	{
+		height = 0.0f;
+		if (_destructibleArena == null || !IsInstanceValid(_destructibleArena))
+			_destructibleArena = GetNodeOrNull<DestructibleArena>("DestructibleArena")!;
+		return _destructibleArena != null && _destructibleArena.TrySampleGroundHeight(position, out height);
+	}
+
+	private bool IsInsideDestructibleGroundBounds(Vector3 position)
+	{
+		if (_destructibleArena == null || !IsInstanceValid(_destructibleArena))
+			_destructibleArena = GetNodeOrNull<DestructibleArena>("DestructibleArena")!;
+		return _destructibleArena != null && _destructibleArena.IsInsideGroundBounds(position);
+	}
+
+	private bool TrySampleImportedArenaHeight(
+		Vector3 position,
+		out float height,
+		bool sampleHighestSurface = false,
+		bool walkableOnly = false)
 	{
 		height = 0.0f;
 		if (GetNodeOrNull<Node3D>("SpaceArena") == null || !IsInsideTree())
 			return false;
 
-		var rayStart = new Vector3(position.X, 32.0f, position.Z);
-		var rayEnd = new Vector3(position.X, -6.0f, position.Z);
-		var query = PhysicsRayQueryParameters3D.Create(rayStart, rayEnd, 1);
-		query.CollideWithAreas = false;
-		query.CollideWithBodies = true;
-		var hit = GetWorld3D().DirectSpaceState.IntersectRay(query);
-		if (!hit.TryGetValue("position", out var hitPosition))
-			return false;
+		var rayStartY = sampleHighestSurface
+			? 32.0f
+			: position.Y + TerrainProbeHeight;
+		var rayStart = new Vector3(position.X, rayStartY, position.Z);
+		var rayEnd = new Vector3(position.X, -14.0f, position.Z);
+		var excluded = new Godot.Collections.Array<Rid>();
+		for (var attempt = 0; attempt < 24; attempt++)
+		{
+			var query = PhysicsRayQueryParameters3D.Create(rayStart, rayEnd, 1);
+			query.CollideWithAreas = false;
+			query.CollideWithBodies = true;
+			query.Exclude = excluded;
+			var hit = GetWorld3D().DirectSpaceState.IntersectRay(query);
+			if (!hit.TryGetValue("position", out var hitPosition))
+				return false;
 
-		height = hitPosition.AsVector3().Y;
-		return true;
+			var collider = hit.TryGetValue("collider", out var colliderVariant)
+				? colliderVariant.AsGodotObject() as Node
+				: null;
+			if (collider?.Name.ToString().Equals("DestructibleGroundBody", StringComparison.OrdinalIgnoreCase) == true)
+			{
+				if (collider is not CollisionObject3D destructibleGroundBody)
+					return false;
+				excluded.Add(destructibleGroundBody.GetRid());
+				continue;
+			}
+			if ((!walkableOnly && sampleHighestSurface) || IsWalkableHeightCollider(collider))
+			{
+				height = hitPosition.AsVector3().Y;
+				return true;
+			}
+
+			if (collider is not CollisionObject3D collisionObject)
+				return false;
+			excluded.Add(collisionObject.GetRid());
+		}
+
+		return false;
+	}
+
+	private static bool IsWalkableHeightCollider(Node? collider)
+	{
+		return collider != null &&
+			(collider.IsInGroup("floor") ||
+			 collider.IsInGroup("platforms") ||
+			 collider.IsInGroup("hills"));
 	}
 
 	private static float HillSurfaceHeight(HillDef hill, float distanceFromCenter)
@@ -5378,9 +5835,23 @@ public partial class Main : Node3D
 			AddChild(celestialFill);
 		}
 		celestialFill.RotationDegrees = new Vector3(38.0f, -118.0f, 12.0f);
-		celestialFill.LightEnergy = 0.62f;
-		celestialFill.LightColor = new Color(0.72f, 0.22f, 1.0f);
+		celestialFill.LightEnergy = 0.24f;
+		celestialFill.LightColor = new Color(0.5f, 0.2f, 0.82f);
 		celestialFill.ShadowEnabled = false;
+
+		var arenaGleam = GetNodeOrNull<OmniLight3D>("ArenaGleam");
+		if (arenaGleam == null)
+		{
+			arenaGleam = new OmniLight3D { Name = "ArenaGleam" };
+			AddChild(arenaGleam);
+		}
+		arenaGleam.Position = new Vector3(8.0f, 14.0f, 5.0f);
+		arenaGleam.LightEnergy = 3.2f;
+		arenaGleam.LightColor = new Color(0.62f, 0.86f, 1.0f);
+		arenaGleam.LightSpecular = 1.6f;
+		arenaGleam.OmniRange = 52.0f;
+		arenaGleam.OmniAttenuation = 0.72f;
+		arenaGleam.ShadowEnabled = false;
 
 		var worldEnvironment = GetNodeOrNull<WorldEnvironment>("WorldEnvironment");
 		if (worldEnvironment == null)
@@ -5401,7 +5872,7 @@ public partial class Main : Node3D
 				{
 					Panorama = panorama,
 					Filter = true,
-					EnergyMultiplier = 0.72f
+					EnergyMultiplier = 0.88f
 				}
 			};
 			environment.BackgroundMode = Godot.Environment.BGMode.Sky;
@@ -5414,8 +5885,8 @@ public partial class Main : Node3D
 			environment.AmbientLightSource = Godot.Environment.AmbientSource.Color;
 		}
 
-		environment.BackgroundEnergyMultiplier = 0.78f;
-		environment.AmbientLightColor = new Color(0.24f, 0.34f, 0.62f);
+		environment.BackgroundEnergyMultiplier = 0.9f;
+		environment.AmbientLightColor = new Color(0.31f, 0.4f, 0.62f);
 		environment.AmbientLightEnergy = 0.48f;
 		environment.GlowEnabled = true;
 		environment.GlowNormalized = true;
@@ -5460,6 +5931,8 @@ public partial class Main : Node3D
 		_mages.Add(mage2);
 		_mages.Add(mage3);
 		_mages.Add(mage4);
+		_availableMages.Clear();
+		_availableMages.AddRange(_mages);
 
 		foreach (var mage in _mages)
 		{
@@ -5483,6 +5956,206 @@ public partial class Main : Node3D
 		BuildSettingsMenu(canvas);
 		BuildGameHud(canvas);
 		BuildMatchOverlay(canvas);
+		BuildDeveloperConsole(canvas);
+	}
+
+	private void BuildDeveloperConsole(CanvasLayer canvas)
+	{
+		_developerConsole = new PanelContainer
+		{
+			Name = "DeveloperConsole",
+			Visible = false,
+			MouseFilter = Control.MouseFilterEnum.Stop,
+			AnchorLeft = 0.0f,
+			AnchorRight = 0.0f,
+			AnchorTop = 0.0f,
+			AnchorBottom = 0.0f,
+			OffsetLeft = 18.0f,
+			OffsetRight = 738.0f,
+			OffsetTop = 18.0f,
+			OffsetBottom = 330.0f
+		};
+		_developerConsole.AddThemeStyleboxOverride("panel", new StyleBoxFlat
+		{
+			BgColor = new Color(0.012f, 0.016f, 0.03f, 0.96f),
+			BorderColor = new Color(0.1f, 0.85f, 0.95f, 0.9f),
+			BorderWidthLeft = 2,
+			BorderWidthTop = 2,
+			BorderWidthRight = 2,
+			BorderWidthBottom = 2,
+			CornerRadiusTopLeft = 7,
+			CornerRadiusTopRight = 7,
+			CornerRadiusBottomLeft = 7,
+			CornerRadiusBottomRight = 7
+		});
+		canvas.AddChild(_developerConsole);
+
+		var margin = new MarginContainer();
+		margin.AddThemeConstantOverride("margin_left", 16);
+		margin.AddThemeConstantOverride("margin_top", 12);
+		margin.AddThemeConstantOverride("margin_right", 16);
+		margin.AddThemeConstantOverride("margin_bottom", 14);
+		_developerConsole.AddChild(margin);
+
+		var content = new VBoxContainer();
+		content.AddThemeConstantOverride("separation", 8);
+		margin.AddChild(content);
+
+		var title = new Label
+		{
+			Text = "CONSOLE DE DESENVOLVEDOR  •  ' para fechar",
+			MouseFilter = Control.MouseFilterEnum.Ignore
+		};
+		title.AddThemeFontSizeOverride("font_size", 18);
+		title.AddThemeColorOverride("font_color", new Color(0.25f, 0.95f, 1.0f));
+		content.AddChild(title);
+
+		_developerConsoleOutput = new RichTextLabel
+		{
+			Name = "Output",
+			FitContent = false,
+			ScrollActive = true,
+			ScrollFollowing = true,
+			CustomMinimumSize = new Vector2(0.0f, 205.0f),
+			MouseFilter = Control.MouseFilterEnum.Stop
+		};
+		_developerConsoleOutput.AddThemeFontSizeOverride("normal_font_size", 16);
+		content.AddChild(_developerConsoleOutput);
+
+		_developerConsoleInput = new LineEdit
+		{
+			Name = "CommandInput",
+			PlaceholderText = "Digite um comando (help para listar)",
+			ClearButtonEnabled = true,
+			CustomMinimumSize = new Vector2(0.0f, 38.0f)
+		};
+		_developerConsoleInput.TextSubmitted += ExecuteDeveloperCommand;
+		content.AddChild(_developerConsoleInput);
+
+		WriteDeveloperConsole("Console pronto. Digite help para ver os comandos.");
+	}
+
+	private static bool IsDeveloperConsoleToggleKey(InputEventKey key)
+	{
+		return key.Keycode == Key.Apostrophe ||
+			   key.PhysicalKeycode == Key.Apostrophe ||
+			   key.Unicode == '\'';
+	}
+
+	private void ToggleDeveloperConsole()
+	{
+		SetDeveloperConsoleVisible(_developerConsole?.Visible != true);
+	}
+
+	private void SetDeveloperConsoleVisible(bool visible)
+	{
+		if (_developerConsole == null)
+			return;
+
+		if (visible)
+		{
+			_mouseModeBeforeConsole = Input.MouseMode;
+			_developerConsole.Visible = true;
+			Input.MouseMode = Input.MouseModeEnum.Visible;
+			_developerConsoleInput.GrabFocus();
+			_developerConsoleInput.CaretColumn = _developerConsoleInput.Text.Length;
+			return;
+		}
+
+		_developerConsole.Visible = false;
+		_developerConsoleInput.ReleaseFocus();
+		Input.MouseMode = _freeCamera ? Input.MouseModeEnum.Captured : _mouseModeBeforeConsole;
+	}
+
+	private void ExecuteDeveloperCommand(string rawCommand)
+	{
+		var command = rawCommand.Trim();
+		_developerConsoleInput.Clear();
+		if (command.Length == 0)
+		{
+			_developerConsoleInput.GrabFocus();
+			return;
+		}
+
+		WriteDeveloperConsole($"> {command}");
+		var parts = command.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+		var commandName = parts[0].ToLowerInvariant();
+
+		switch (commandName)
+		{
+			case "free_walk":
+				if (parts.Length == 1)
+				{
+					_freeWalk = !_freeWalk;
+				}
+				else if (parts[1].Equals("on", StringComparison.OrdinalIgnoreCase))
+				{
+					_freeWalk = true;
+				}
+				else if (parts[1].Equals("off", StringComparison.OrdinalIgnoreCase))
+				{
+					_freeWalk = false;
+				}
+				else
+				{
+					WriteDeveloperConsole("Uso: free_walk [on|off]");
+					break;
+				}
+
+				WriteDeveloperConsole($"free_walk: {(_freeWalk ? "ON — movimento não será gasto." : "OFF — limite de movimento restaurado.")}");
+				break;
+
+			case "free_camera":
+				if (parts.Length == 1)
+				{
+					SetFreeCameraEnabled(!_freeCamera);
+				}
+				else if (parts[1].Equals("on", StringComparison.OrdinalIgnoreCase))
+				{
+					SetFreeCameraEnabled(true);
+				}
+				else if (parts[1].Equals("off", StringComparison.OrdinalIgnoreCase))
+				{
+					SetFreeCameraEnabled(false);
+				}
+				else
+				{
+					WriteDeveloperConsole("Uso: free_camera [on|off]");
+					break;
+				}
+
+				WriteDeveloperConsole($"free_camera: {(_freeCamera ? "ON — WASD move, Espaço/E sobe, Q/Ctrl desce, Shift acelera." : "OFF — câmera voltou ao personagem.")}");
+				break;
+
+			case "help":
+				WriteDeveloperConsole("Comandos disponíveis:");
+				WriteDeveloperConsole("  free_walk       alterna movimento gratuito");
+				WriteDeveloperConsole("  free_walk on    ativa movimento gratuito");
+				WriteDeveloperConsole("  free_walk off   desativa movimento gratuito");
+				WriteDeveloperConsole("  free_camera     alterna câmera livre de teste");
+				WriteDeveloperConsole("  free_camera on  ativa câmera livre (WASD, Espaço/E, Q/Ctrl, Shift)");
+				WriteDeveloperConsole("  free_camera off volta a câmera ao personagem");
+				WriteDeveloperConsole("  clear           limpa o console");
+				break;
+
+			case "clear":
+				_developerConsoleOutput.Clear();
+				break;
+
+			default:
+				WriteDeveloperConsole($"Comando desconhecido: {commandName}. Digite help.");
+				break;
+		}
+
+		_developerConsoleInput.GrabFocus();
+	}
+
+	private void WriteDeveloperConsole(string message)
+	{
+		if (_developerConsoleOutput == null)
+			return;
+
+		_developerConsoleOutput.AppendText(message + "\n");
 	}
 
 	private void BuildCharacterSelectMenu(CanvasLayer canvas)
@@ -5752,7 +6425,7 @@ public partial class Main : Node3D
 		};
 		_mainMenu.AddChild(center);
 
-		var panel = CreateMenuPanel(new Vector2(560, 720));
+		var panel = CreateMenuPanel(new Vector2(560, 780));
 		center.AddChild(panel);
 
 		var margin = new MarginContainer();
@@ -5803,7 +6476,36 @@ public partial class Main : Node3D
 		_teamRosterLabel.CustomMinimumSize = new Vector2(0, 70);
 		box.AddChild(_teamRosterLabel);
 
-		var localButton = new Button { Text = "Jogar local", CustomMinimumSize = new Vector2(0, 42) };
+		var botRow = new HBoxContainer
+		{
+			Alignment = BoxContainer.AlignmentMode.Center
+		};
+		botRow.AddThemeConstantOverride("separation", 10);
+		_localBotCountLabel = new Label
+		{
+			Name = "LocalBotCount",
+			HorizontalAlignment = HorizontalAlignment.Center,
+			CustomMinimumSize = new Vector2(150, 34)
+		};
+		_removeLocalBotButton = new Button { Name = "RemoveLocalBot", Text = "- Remover", CustomMinimumSize = new Vector2(105, 34) };
+		_addLocalBotButton = new Button { Name = "AddLocalBot", Text = "+ Adicionar bot", CustomMinimumSize = new Vector2(135, 34) };
+		_removeLocalBotButton.Pressed += () =>
+		{
+			_localBotCount = Mathf.Max(1, _localBotCount - 1);
+			UpdateLocalBotControls();
+		};
+		_addLocalBotButton.Pressed += () =>
+		{
+			_localBotCount = Mathf.Min(MaxNetworkPlayers - 1, _localBotCount + 1);
+			UpdateLocalBotControls();
+		};
+		botRow.AddChild(_removeLocalBotButton);
+		botRow.AddChild(_localBotCountLabel);
+		botRow.AddChild(_addLocalBotButton);
+		box.AddChild(botRow);
+		UpdateLocalBotControls();
+
+		var localButton = new Button { Name = "PlayLocal", Text = "Jogar local", CustomMinimumSize = new Vector2(0, 42) };
 		localButton.Pressed += StartLocalGame;
 		box.AddChild(localButton);
 
@@ -5853,6 +6555,17 @@ public partial class Main : Node3D
 			UpdateTeamSelectionUi();
 		};
 		UpdateTeamSelectionUi();
+	}
+
+	private void UpdateLocalBotControls()
+	{
+		if (_localBotCountLabel == null)
+			return;
+
+		_localBotCount = Mathf.Clamp(_localBotCount, 1, MaxNetworkPlayers - 1);
+		_localBotCountLabel.Text = _localBotCount == 1 ? "1 bot" : $"{_localBotCount} bots";
+		_removeLocalBotButton.Disabled = _localBotCount <= 1;
+		_addLocalBotButton.Disabled = _localBotCount >= MaxNetworkPlayers - 1;
 	}
 
 	private void BuildSettingsMenu(CanvasLayer canvas)
@@ -5924,6 +6637,23 @@ public partial class Main : Node3D
 		_fullscreenCheck.ButtonPressed = windowMode is DisplayServer.WindowMode.Fullscreen or DisplayServer.WindowMode.ExclusiveFullscreen;
 		_fullscreenCheck.Toggled += OnFullscreenToggled;
 		box.AddChild(_fullscreenCheck);
+
+		_screenShakeCheck = new CheckBox
+		{
+			Name = "ScreenShakeToggle",
+			Text = "Tremor de tela ao destruir o chão",
+			ButtonPressed = _screenShakeEnabled
+		};
+		_screenShakeCheck.Toggled += enabled =>
+		{
+			_screenShakeEnabled = enabled;
+			if (!enabled)
+			{
+				_terrainShakeRemaining = 0.0f;
+				_terrainShakeStrength = 0.0f;
+			}
+		};
+		box.AddChild(_screenShakeCheck);
 
 		box.AddChild(new Label { Text = "Musica" });
 		_musicVolumeSlider = CreateVolumeSlider(10.0);
@@ -6362,11 +7092,36 @@ public partial class Main : Node3D
 		_networkEnabled = false;
 		_isHost = false;
 		_localMageIndex = 0;
+		ConfigureActiveParticipants(_localBotCount + 1);
 		_networkStatusLabel.Text = "Offline local";
 		ApplyTeamAssignmentsForCurrentMode(true);
 		ApplyLocalPlayerName();
 		UpdateTeamSelectionUi();
+		_activeMageIndex = 0;
+		StartTurn(_player);
 		BeginGameplay();
+	}
+
+	private void ConfigureActiveParticipants(int totalParticipants)
+	{
+		if (_availableMages.Count == 0)
+			return;
+
+		totalParticipants = Mathf.Clamp(totalParticipants, 2, _availableMages.Count);
+		_mages.Clear();
+		for (var i = 0; i < _availableMages.Count; i++)
+		{
+			var mage = _availableMages[i];
+			var active = i < totalParticipants;
+			mage.Visible = active;
+			mage.CollisionLayer = active ? 2u : 0u;
+			mage.CollisionMask = active ? 4u : 0u;
+			mage.ProcessMode = active ? ProcessModeEnum.Inherit : ProcessModeEnum.Disabled;
+			if (active)
+				_mages.Add(mage);
+		}
+
+		GameDebugLog.Info("MATCH", $"Active participants={_mages.Count} player=1 bots={Mathf.Max(0, _mages.Count - 1)}");
 	}
 
 	private void ApplyLocalPlayerName()
@@ -6571,6 +7326,7 @@ public partial class Main : Node3D
 
 	private void BeginHostNetworkGame()
 	{
+		ConfigureActiveParticipants(MaxNetworkPlayers);
 		var peer = new ENetMultiplayerPeer();
 		var error = peer.CreateServer(NetworkPort, MaxNetworkPlayers - 1);
 		if (error != Error.Ok)
@@ -6600,6 +7356,7 @@ public partial class Main : Node3D
 
 	private void BeginJoinNetworkGame()
 	{
+		ConfigureActiveParticipants(MaxNetworkPlayers);
 		var peer = new ENetMultiplayerPeer();
 		var host = string.IsNullOrWhiteSpace(_joinIpInput.Text) ? "127.0.0.1" : _joinIpInput.Text.Trim();
 		var error = peer.CreateClient(host, NetworkPort);
@@ -7028,6 +7785,26 @@ public partial class Main : Node3D
 	}
 
 	[Rpc(MultiplayerApi.RpcMode.Authority)]
+	private void ClientApplyTerrainImpact(
+		float px, float py, float pz,
+		float vx, float vy, float vz,
+		int weapon,
+		int projectileKind,
+		int damage)
+	{
+		if (_isHost)
+			return;
+
+		ApplyTerrainImpact(
+			new Vector3(px, py, pz),
+			new Vector3(vx, vy, vz),
+			(WeaponType)weapon,
+			(ProjectileKind)projectileKind,
+			damage,
+			false);
+	}
+
+	[Rpc(MultiplayerApi.RpcMode.Authority)]
 	private void ClientResolveProjectile(float x, float y, float z, int damage)
 	{
 		if (_isHost)
@@ -7329,7 +8106,7 @@ public partial class Main : Node3D
 	{
 		_aimRig = new Node3D { Name = "AimIndicator" };
 		AddChild(_aimRig);
-		CreateAimTrajectorySegments(_aimRig, _aimTrajectorySegments, new Color(1.0f, 0.56f, 0.08f), 0.92f);
+		CreateAimTrajectorySegments(_aimRig, _aimTrajectorySegments, new Color(0.76f, 0.9f, 1.0f), 0.96f);
 
 		_lastAimGhostRig = new Node3D { Name = "LastLocalAimGhost" };
 		AddChild(_lastAimGhostRig);
@@ -7356,8 +8133,8 @@ public partial class Main : Node3D
 		for (var i = 0; i < segmentCount; i++)
 		{
 			var progress = i / (float)(segmentCount - 1);
-			var opacity = Mathf.Lerp(maximumOpacity, 0.015f, Mathf.Pow(progress, 1.45f));
-			var radius = Mathf.Lerp(0.016f, 0.004f, progress);
+			var opacity = Mathf.Lerp(maximumOpacity, 0.025f, Mathf.Pow(progress, 1.35f));
+			var radius = Mathf.Lerp(0.032f, 0.01f, progress);
 			var materialColor = new Color(color.R, color.G, color.B, opacity);
 			var segment = new MeshInstance3D
 			{
@@ -7367,17 +8144,20 @@ public partial class Main : Node3D
 				{
 					TopRadius = radius,
 					BottomRadius = radius,
-					Height = 0.1f,
-					RadialSegments = 8
+					Height = 0.16f,
+					RadialSegments = 12
 				},
 				MaterialOverride = new StandardMaterial3D
 				{
 					AlbedoColor = materialColor,
+					Metallic = 1.0f,
+					MetallicSpecular = 0.92f,
+					Roughness = Mathf.Lerp(0.06f, 0.18f, progress),
 					EmissionEnabled = true,
 					Emission = color,
-					EmissionEnergyMultiplier = Mathf.Lerp(1.1f, 0.25f, progress),
+					EmissionEnergyMultiplier = Mathf.Lerp(0.42f, 0.06f, progress),
 					Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
-					ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded
+					CullMode = BaseMaterial3D.CullModeEnum.Disabled
 				}
 			};
 			parent.AddChild(segment);
@@ -7431,7 +8211,7 @@ public partial class Main : Node3D
 
 		if (_lastAimGhostRig.Visible)
 		{
-			var origin = LocalMage.Muzzle.GlobalPosition + Vector3.Up * 0.28f;
+			var origin = AimGuideBasePosition(LocalMage);
 			var ghostPoints = new List<Vector3>(_lastLocalAimOffsets.Count);
 			foreach (var offset in _lastLocalAimOffsets)
 				ghostPoints.Add(origin + offset);
@@ -7443,19 +8223,24 @@ public partial class Main : Node3D
 
 	private List<Vector3> BuildAimTrajectoryPoints()
 	{
-		const float totalGuideLength = 1.5f;
 		const int segmentCount = 12;
 		var direction = LaunchDirection(LocalMage);
-		var start = LocalMage.Muzzle.GlobalPosition + Vector3.Up * 0.28f;
-		var points = new List<Vector3>(segmentCount + 1);
-		for (var i = 0; i <= segmentCount; i++)
-			points.Add(start + direction * (totalGuideLength * i / segmentCount));
+		var start = ProjectileSpawnPosition(LocalMage, direction);
+		var points = new List<Vector3>(segmentCount * 2);
+		for (var i = 0; i < segmentCount; i++)
+		{
+			var progress = i / (float)(segmentCount - 1);
+			var dashStart = start + direction * (i * 0.29f);
+			var dashLength = Mathf.Lerp(0.19f, 0.08f, progress);
+			points.Add(dashStart);
+			points.Add(dashStart + direction * dashLength);
+		}
 		return points;
 	}
 
 	private static void UpdateAimTrajectorySegments(List<MeshInstance3D> segments, IReadOnlyList<Vector3> points)
 	{
-		var activeSegments = Mathf.Min(segments.Count, Mathf.Max(0, points.Count - 1));
+		var activeSegments = Mathf.Min(segments.Count, points.Count / 2);
 		for (var i = 0; i < segments.Count; i++)
 		{
 			var segment = segments[i];
@@ -7463,8 +8248,8 @@ public partial class Main : Node3D
 			if (!segment.Visible)
 				continue;
 
-			var from = points[i];
-			var to = points[i + 1];
+			var from = points[i * 2];
+			var to = points[i * 2 + 1];
 			var delta = to - from;
 			var length = delta.Length();
 			if (length < 0.002f)
@@ -7484,7 +8269,7 @@ public partial class Main : Node3D
 
 	private void CaptureLastLocalAimGhost()
 	{
-		var origin = LocalMage.Muzzle.GlobalPosition + Vector3.Up * 0.28f;
+		var origin = AimGuideBasePosition(LocalMage);
 		var points = BuildAimTrajectoryPoints();
 		_lastLocalAimOffsets.Clear();
 		foreach (var point in points)
@@ -7809,26 +8594,33 @@ public partial class Main : Node3D
 
 	private static Vector3 ClampToArena(Vector3 position)
 	{
-		var horizontal = new Vector2(position.X, position.Z);
-		var maximumRadius = ArenaFallEdge - 0.8f;
-		if (horizontal.LengthSquared() > maximumRadius * maximumRadius)
-		{
-			horizontal = horizontal.Normalized() * maximumRadius;
-			position.X = horizontal.X;
-			position.Z = horizontal.Y;
-		}
-		return position;
+		return ClampToEllipse(position, ArenaGroundRadiusX - 0.8f, ArenaGroundRadiusZ - 0.8f);
 	}
 
 	private static Vector3 ClampToFallSafetyBounds(Vector3 position)
 	{
-		var horizontal = new Vector2(position.X, position.Z);
-		if (horizontal.LengthSquared() > ArenaFallSafetyLimit * ArenaFallSafetyLimit)
-		{
-			horizontal = horizontal.Normalized() * ArenaFallSafetyLimit;
-			position.X = horizontal.X;
-			position.Z = horizontal.Y;
-		}
+		return ClampToEllipse(
+			position,
+			ArenaGroundRadiusX + ArenaFallSafetyMargin,
+			ArenaGroundRadiusZ + ArenaFallSafetyMargin);
+	}
+
+	private static bool IsOutsideEllipse(Vector3 position, float radiusX, float radiusZ)
+	{
+		var normalizedX = position.X / radiusX;
+		var normalizedZ = position.Z / radiusZ;
+		return normalizedX * normalizedX + normalizedZ * normalizedZ >= 1.0f;
+	}
+
+	private static Vector3 ClampToEllipse(Vector3 position, float radiusX, float radiusZ)
+	{
+		var normalized = new Vector2(position.X / radiusX, position.Z / radiusZ);
+		if (normalized.LengthSquared() <= 1.0f)
+			return position;
+
+		var scale = 1.0f / normalized.Length();
+		position.X *= scale;
+		position.Z *= scale;
 		return position;
 	}
 }
